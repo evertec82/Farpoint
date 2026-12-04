@@ -194,16 +194,20 @@ void TextureCache::ProcessDownloadImages() {
                 info.size.height == 1 && info.size.depth == 1 && info.resources.layers == 1) {
                 if (pixel_mode == PixelReadback::Skip || pixel_mode == PixelReadback::Gpu) {
                     const u32 pixel_bytes = info.num_bits / 8;
-                    if (pixel_mode == PixelReadback::Gpu && gpu_pixels.size() < 16 &&
-                        std::ranges::find(gpu_pixels, std::pair<VAddr, u32>{
-                                                          info.guest_address, pixel_bytes}) ==
-                            gpu_pixels.end()) {
-                        gpu_pixels.emplace_back(info.guest_address, pixel_bytes);
-                        LOG_INFO(Render_Vulkan,
-                                 "Single-pixel render target {:#x} ({} bytes, {} in memory, "
-                                 "tiled {}) stays on the GPU",
-                                 info.guest_address, pixel_bytes, info.guest_size,
-                                 bool(info.props.is_tiled));
+                    if (pixel_mode == PixelReadback::Gpu) {
+                        auto it = std::ranges::find(gpu_pixels, info.guest_address,
+                                                    &GpuPixel::address);
+                        if (it != gpu_pixels.end()) {
+                            it->bytes = pixel_bytes;
+                            it->image_id = image_id;
+                        } else if (gpu_pixels.size() < 16) {
+                            gpu_pixels.push_back({info.guest_address, pixel_bytes, image_id});
+                            LOG_INFO(Render_Vulkan,
+                                     "Single-pixel render target {:#x} ({} bytes, {} in memory, "
+                                     "tiled {}) stays on the GPU",
+                                     info.guest_address, pixel_bytes, info.guest_size,
+                                     bool(info.props.is_tiled));
+                        }
                     }
                     if (True(image.flags & ImageFlagBits::GpuModified)) {
                         Common::FarpointProbe::AddAsyncImageReadback(info.guest_address,
@@ -961,7 +965,7 @@ void TextureCache::RefreshImage(Image& image) {
     }
 
     if (HasGpuPixels() && image.info.size.width == 1 && image.info.size.height == 1) {
-        ForEachGpuPixel(image.info.guest_address, 1, [&](VAddr, u32) {
+        ForEachGpuPixel(image.info.guest_address, 1, [&](GpuPixel&) {
             Common::FarpointProbe::AddPixelOutcome(Common::FarpointProbe::PixelOutcome::Refreshed,
                                                    static_cast<u32>(image.flags));
         });
@@ -1275,6 +1279,11 @@ void TextureCache::DeleteImage(ImageId image_id) {
         std::unique_lock lk{download_images_mutex};
         if (download_images.contains(image_id)) {
             download_images.erase(image_id);
+        }
+    }
+    for (auto& pixel : gpu_pixels) {
+        if (pixel.image_id == image_id) {
+            pixel.image_id = {};
         }
     }
 

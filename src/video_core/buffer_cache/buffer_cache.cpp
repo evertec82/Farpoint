@@ -216,7 +216,8 @@ std::pair<const Buffer*, u64> BufferCache::ObtainBuffer(VAddr device_addr, u32 s
     // gets the pixel copied in on the GPU, after any CPU-side data is uploaded.
     if (!is_written && texture_cache.HasGpuPixels()) {
         bool overlaps = false;
-        texture_cache.ForEachGpuPixel(device_addr, size, [&](VAddr, u32) { overlaps = true; });
+        texture_cache.ForEachGpuPixel(device_addr, size,
+                                      [&](TextureCache::GpuPixel&) { overlaps = true; });
         if (overlaps) {
             Common::FarpointProbe::AddPixelRead();
             const u64 first_block = device_addr >> block_shift;
@@ -224,25 +225,20 @@ std::pair<const Buffer*, u64> BufferCache::ObtainBuffer(VAddr device_addr, u32 s
             const auto* arena = GetArena(first_block, last_block);
             EnsureResident(arena, first_block, last_block);
             SynchronizeMemory(arena, device_addr, size, false, is_texel_buffer);
-            texture_cache.ForEachGpuPixel(device_addr, size, [&](VAddr address, u32 bytes) {
+            texture_cache.ForEachGpuPixel(device_addr, size, [&](TextureCache::GpuPixel& kept) {
                 using Common::FarpointProbe::PixelOutcome;
-                if (address < device_addr || address + bytes > device_addr + size) {
+                const VAddr address = kept.address;
+                if (address < device_addr || address + kept.bytes > device_addr + size) {
                     Common::FarpointProbe::AddPixelOutcome(PixelOutcome::Outside, 0);
                     return;
                 }
-                Image* pixel = nullptr;
-                texture_cache.ForEachImageWithAddress(address, [&](ImageId, Image& image) {
-                    const auto& info = image.info;
-                    if (pixel == nullptr && info.guest_address == address &&
-                        image.usage.render_target && info.size.width == 1 &&
-                        info.size.height == 1 && info.num_bits / 8 == bytes) {
-                        pixel = &image;
-                    }
-                });
-                if (pixel == nullptr) {
+                if (!kept.image_id) {
                     Common::FarpointProbe::AddPixelOutcome(PixelOutcome::NoImage, 0);
                     return;
                 }
+                // the image last rendered at this address (the page table may no longer list it
+                // there: on 4 Dec a lookup by address stopped finding it after a minute)
+                Image* pixel = &texture_cache.GetImage(kept.image_id);
                 const u32 flags = static_cast<u32>(pixel->flags);
                 if (False(pixel->flags & ImageFlagBits::GpuModified) ||
                     True(pixel->flags & ImageFlagBits::GpuDirty)) {
