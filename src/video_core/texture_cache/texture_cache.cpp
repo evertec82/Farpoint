@@ -169,22 +169,27 @@ void TextureCache::ProcessDownloadImages() {
     // 4 Dec, patches 12-13: nothing reads the copy (no CPU access through any mapping, no RAM
     // upload covers it). The waiting copy only mattered because its GPU wait made the next
     // end-of-pipe fence honest; liverpool.cpp now does that itself (SHADPS4_HONEST_EOP).
-    // Defaults to skip.
-    enum class PixelReadback { Wait, Async, Skip, Gpu };
+    // (tested 4 Dec, patch 14: still washed out, so it is not the end-of-pipe fence either)
+    //   finish  - not copied, but the GPU thread still waits for the GPU at this point
+    //   nowrite - copied and waited for, but the copy is never written to guest memory
+    // Defaults to wait.
+    enum class PixelReadback { Wait, Async, Skip, Gpu, Finish, NoWrite };
     static const PixelReadback pixel_mode = [] {
         const char* value = std::getenv("SHADPS4_PIXEL_READBACKS");
-        const std::string_view mode = value != nullptr ? value : "skip";
-        const PixelReadback result = mode == "wait"    ? PixelReadback::Wait
-                                     : mode == "async" ? PixelReadback::Async
-                                     : mode == "skip"  ? PixelReadback::Skip
-                                                       : PixelReadback::Gpu;
+        const std::string_view mode = value != nullptr ? value : "wait";
+        const PixelReadback result = mode == "async"     ? PixelReadback::Async
+                                     : mode == "skip"    ? PixelReadback::Skip
+                                     : mode == "gpu"     ? PixelReadback::Gpu
+                                     : mode == "finish"  ? PixelReadback::Finish
+                                     : mode == "nowrite" ? PixelReadback::NoWrite
+                                                         : PixelReadback::Wait;
+        static constexpr const char* Names[] = {"wait", "async",  "skip",
+                                                "gpu",  "finish", "nowrite"};
         LOG_INFO(Render_Vulkan, "Single-pixel render target readbacks: {}",
-                 result == PixelReadback::Wait    ? "wait"
-                 : result == PixelReadback::Async ? "async"
-                 : result == PixelReadback::Skip  ? "skip"
-                                                  : "gpu");
+                 Names[static_cast<int>(result)]);
         return result;
     }();
+    bool pixel_finish = false;
     const auto start = std::chrono::steady_clock::now();
     SmallVector<Common::UniqueFunction<void>, 8> completions;
     u64 bytes = 0;
@@ -207,6 +212,21 @@ void TextureCache::ProcessDownloadImages() {
             const auto& info = image.info;
             if (image.usage.render_target && !info.props.is_block && info.size.width == 1 &&
                 info.size.height == 1 && info.size.depth == 1 && info.resources.layers == 1) {
+                if (pixel_mode == PixelReadback::Finish) {
+                    pixel_finish |= True(image.flags & ImageFlagBits::GpuModified);
+                    Common::FarpointProbe::AddAsyncImageReadback(info.guest_address,
+                                                                 info.num_bits);
+                    continue;
+                }
+                if (pixel_mode == PixelReadback::NoWrite) {
+                    if (auto complete = QueueImageDownload(image_id, false, bytes)) {
+                        // the copy is made and waited for, then thrown away
+                        pixel_finish = true;
+                        Common::FarpointProbe::AddAsyncImageReadback(info.guest_address,
+                                                                     info.num_bits);
+                    }
+                    continue;
+                }
                 if (pixel_mode == PixelReadback::Skip || pixel_mode == PixelReadback::Gpu) {
                     const u32 pixel_bytes = info.num_bits / 8;
                     if (pixel_mode == PixelReadback::Gpu) {
@@ -265,6 +285,11 @@ void TextureCache::ProcessDownloadImages() {
         for (auto& complete : completions) {
             complete();
         }
+    }
+    if (pixel_finish) {
+        const auto finish_start = std::chrono::steady_clock::now();
+        scheduler.Finish();
+        Common::FarpointProbe::AddWait(Common::FarpointProbe::Wait::ImageReadback, finish_start);
     }
     download_images.clear();
     if (images != 0) {

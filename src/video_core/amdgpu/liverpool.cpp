@@ -695,12 +695,15 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<c
                 // Written right here, it is signalled when the command is *read*, possibly long
                 // before the GPU gets there; the title then reuses memory the GPU still needs.
                 // (Farpoint: its exposure went wrong whenever nothing else happened to make the
-                // GPU thread wait for the GPU first.) With SHADPS4_HONEST_EOP on (the default)
+                // GPU thread wait for the GPU first.) With SHADPS4_HONEST_EOP=1
                 // the fence is signalled by the scheduler's priority thread once the GPU has
                 // really reached it, and the work is submitted now so the GPU gets there.
                 static const bool honest_eop = [] {
+                    // off by default: tested 4 Dec (patch 14), Farpoint submits about 70 of
+                    // these a frame, the extra submissions cost half the frame rate, and the
+                    // picture was still washed out
                     const char* value = std::getenv("SHADPS4_HONEST_EOP");
-                    const bool on = value == nullptr || value[0] != '0';
+                    const bool on = value != nullptr && value[0] == '1';
                     LOG_INFO(Render_Vulkan, "End-of-pipe fences signalled when the GPU is done: {}",
                              on);
                     return on;
