@@ -4,6 +4,7 @@
 #pragma once
 
 #include <mutex>
+#include <source_location>
 #include <utility>
 #include <vector>
 #include <absl/container/flat_hash_map.h>
@@ -339,7 +340,12 @@ private:
     Common::UniqueFunction<void> QueueImageDownload(ImageId image_id, bool deferred, u64& bytes);
 
     /// Register image in the page table
-    void RegisterImage(ImageId image);
+    void RegisterImage(ImageId image,
+                       std::source_location where = std::source_location::current());
+
+    /// Pacing probe: a 1x1 render target address seen in ProcessDownloadImages was registered or
+    /// freed (where = the texture cache line that did it).
+    void NoteImageEvent(bool registered, ImageId image_id, u32 line);
 
     /// Unregister image from the page table
     void UnregisterImage(ImageId image);
@@ -363,7 +369,9 @@ private:
     }
 
     /// Removes image from the cache and schedules it for deletion.
-    void FreeImage(ImageId image_id) {
+    void FreeImage(ImageId image_id,
+                   std::source_location where = std::source_location::current()) {
+        NoteImageEvent(false, image_id, where.line());
         {
             std::scoped_lock lk{slot_images[image_id].mutex};
             UntrackImage(image_id);
@@ -391,6 +399,7 @@ private:
     absl::flat_hash_map<u64, SamplerId> samplers;
     absl::flat_hash_set<ImageId> download_images;
     std::vector<GpuPixel> gpu_pixels;
+    std::vector<VAddr> watched_pixels; ///< 1x1 render targets read back (pacing probe)
     u64 total_used_memory = 0;
     u64 trigger_gc_memory = 0;
     u64 pressure_gc_memory = 0;

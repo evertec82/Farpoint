@@ -164,11 +164,13 @@ void TextureCache::ProcessDownloadImages() {
     //   gpu   - not copied back; buffers that read its memory get it copied in on the GPU
     //           (the 4 Dec read watch saw no CPU access: the reader is a draw's read-only
     //           buffer, filled from guest memory by BufferCache::ObtainBuffer)
-    // This test build defaults to gpu.
+    //           (tested 4 Dec, patches 08-10: the image is freed and re-created between
+    //           being rendered and being read, so most reads find nothing to copy from)
+    // Defaults to wait.
     enum class PixelReadback { Wait, Async, Skip, Gpu };
     static const PixelReadback pixel_mode = [] {
         const char* value = std::getenv("SHADPS4_PIXEL_READBACKS");
-        const std::string_view mode = value != nullptr ? value : "gpu";
+        const std::string_view mode = value != nullptr ? value : "wait";
         const PixelReadback result = mode == "wait"    ? PixelReadback::Wait
                                      : mode == "async" ? PixelReadback::Async
                                      : mode == "skip"  ? PixelReadback::Skip
@@ -187,6 +189,15 @@ void TextureCache::ProcessDownloadImages() {
     u64 single_pixels = 0;
     const bool grouped = batch && download_images.size() > 1;
     for (const ImageId image_id : download_images) {
+        {
+            const Image& image = slot_images[image_id];
+            const auto& info = image.info;
+            if (image.usage.render_target && info.size.width == 1 && info.size.height == 1 &&
+                watched_pixels.size() < 16 &&
+                std::ranges::find(watched_pixels, info.guest_address) == watched_pixels.end()) {
+                watched_pixels.push_back(info.guest_address);
+            }
+        }
         if (pixel_mode != PixelReadback::Wait) {
             const Image& image = slot_images[image_id];
             const auto& info = image.info;
@@ -1034,7 +1045,27 @@ vk::Sampler TextureCache::GetSampler(const AmdGpu::Sampler& sharp,
     return sampler.Handle();
 }
 
-void TextureCache::RegisterImage(ImageId image_id) {
+void TextureCache::NoteImageEvent(bool registered, ImageId image_id, u32 line) {
+    if (watched_pixels.empty() || !Common::FarpointProbe::Enabled()) {
+        return;
+    }
+    const Image& image = slot_images[image_id];
+    const auto& info = image.info;
+    if (std::ranges::find(watched_pixels, info.guest_address) == watched_pixels.end()) {
+        return;
+    }
+    const u32 usage = (image.usage.texture ? 1u : 0u) | (image.usage.storage ? 2u : 0u) |
+                      (image.usage.render_target ? 4u : 0u) |
+                      (image.usage.depth_target ? 8u : 0u);
+    Common::FarpointProbe::AddImageEvent(registered, line, info.guest_address, info.size.width,
+                                         info.size.height, info.num_bits,
+                                         static_cast<u32>(info.pixel_format),
+                                         bool(info.props.is_tiled), usage,
+                                         static_cast<u32>(image.flags));
+}
+
+void TextureCache::RegisterImage(ImageId image_id, std::source_location where) {
+    NoteImageEvent(true, image_id, where.line());
     Image& image = slot_images[image_id];
     ASSERT_MSG(False(image.flags & ImageFlagBits::Registered),
                "Trying to register an already registered image");

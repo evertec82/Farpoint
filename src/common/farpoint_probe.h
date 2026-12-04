@@ -85,6 +85,9 @@ struct State {
     u64 async_image_n{};
     u64 async_image_last{};
     u32 async_image_bits{};
+    // register/free events of 1x1 render target addresses, keyed by
+    // (registered, line, address, w, h, bits, format, tiled, usage, flags)
+    std::map<std::tuple<bool, u32, u64, u32, u32, u32, u32, bool, u32, u32>, u64> image_events;
     u64 compiles{};
     double compile_ms{};
     double compile_max{};
@@ -230,6 +233,17 @@ inline void AddGuestReadFault(u64 rip, u64 caller, u64 address, Clock::time_poin
 
 // GPU command processor: time spent creating a new pipeline (shader translation, plus the driver compile when it
 // is not asynchronous). new_pipeline = false for the wait at the first draw for an asynchronous compile to finish.
+// the texture cache registered (created) or freed an image at the address of a 1x1 render target
+inline void AddImageEvent(bool registered, u32 line, u64 address, u32 width, u32 height, u32 bits,
+                          u32 format, bool tiled, u32 usage, u32 flags) {
+    if (!Enabled()) {
+        return;
+    }
+    auto& s = Get();
+    std::scoped_lock lk{s.mutex};
+    ++s.image_events[{registered, line, address, width, height, bits, format, tiled, usage, flags}];
+}
+
 inline void AddPipelineCompile(Clock::time_point start, bool new_pipeline = true) {
     if (!Enabled()) {
         return;
@@ -351,6 +365,28 @@ inline void Report(State& s, Clock::time_point now) {
                  "as not newer (flags {:#x}); {} re-uploads of the kept pixel from guest memory "
                  "(flags {:#x})",
                  reads, n[0], f[0], n[1], n[2], n[3], f[3], n[4], f[4]);
+    }
+    if (!s.image_events.empty()) {
+        std::vector<std::pair<u64, decltype(s.image_events)::key_type>> events;
+        for (const auto& [key, count] : s.image_events) {
+            events.emplace_back(count, key);
+        }
+        std::sort(events.begin(), events.end(),
+                  [](const auto& a, const auto& b) { return a.first > b.first; });
+        LOG_INFO(Render_Vulkan,
+                 "Probe: images created or freed at 1x1 render target addresses: {} kinds",
+                 events.size());
+        for (size_t i = 0; i < events.size() && i < 12; ++i) {
+            const auto& [count, key] = events[i];
+            const auto& [registered, line, address, w, h, bits, format, tiled, usage, flags] = key;
+            LOG_INFO(Render_Vulkan,
+                     "Probe:   {} at texture_cache line {}: {:#x} {}x{} {} bits, Vulkan format "
+                     "{}, tiled {}, usage {:#x} (1 texture, 2 storage, 4 render target), flags "
+                     "{:#x}: {} times",
+                     registered ? "created" : "freed", line, address, w, h, bits, format, tiled,
+                     usage, flags, count);
+        }
+        s.image_events.clear();
     }
     LOG_INFO(Render_Vulkan, "Probe: {} new pipelines, GPU thread spent {:.1f} ms creating or waiting for them (max {:.1f})", s.compiles,
              s.compile_ms, s.compile_max);
