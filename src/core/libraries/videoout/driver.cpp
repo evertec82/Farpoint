@@ -12,6 +12,7 @@
 
 #include "common/assert.h"
 #include "common/debug.h"
+#include "common/farpoint_probe.h"
 #include "common/thread.h"
 #include "core/vr/presentation_timer.h"
 #include "core/debug_state.h"
@@ -408,6 +409,7 @@ bool VideoOutDriver::SubmitFlip(VideoOutPort* port, s32 index, s64 flip_arg,
         FinishFlip(port, index, flip_arg, is_eop, lock_generation);
         return true;
     }
+    Common::FarpointProbe::OnFlip();
 
     if (!is_eop) {
         // Non EOP flips can arrive from any thread so ask GPU thread to perform them

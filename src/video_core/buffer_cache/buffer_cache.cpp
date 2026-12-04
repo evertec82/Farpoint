@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: Copyright 2024 shadPS4 Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+#include "common/farpoint_probe.h"
 #include "common/slow_operation.h"
 #include <algorithm>
 #include <chrono>
@@ -169,11 +170,13 @@ void BufferCache::DownloadMemory(const Buffer* arena, VAddr device_addr, u64 siz
     static const bool timing = std::getenv("SHADPS4_GPU_WAIT_TIMING") != nullptr;
     const auto start = timing ? std::chrono::steady_clock::now()
                               : std::chrono::steady_clock::time_point{};
+    const auto probe_start = Common::FarpointProbe::Clock::now();
     runtime.CopyBuffer(arena, download.buffer, copies);
     {
         const Common::SlowOperation timing{"BufferCache::DownloadGpuWait"};
         scheduler.Finish();
     }
+    Common::FarpointProbe::AddWait(Common::FarpointProbe::Wait::BufferReadback, probe_start);
 
     const Common::SlowOperation copy_timing{"BufferCache::DownloadWriteback"};
     download.buffer->Invalidate(download.offset, download.size);

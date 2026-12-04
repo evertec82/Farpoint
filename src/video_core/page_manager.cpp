@@ -8,6 +8,7 @@
 #include "common/debug.h"
 #include "common/div_ceil.h"
 #include "common/error.h"
+#include "common/farpoint_probe.h"
 #include "common/multi_level_page_table.h"
 #include "common/signal_context.h"
 #include "common/thread.h"
@@ -439,7 +440,30 @@ struct SignalImpl : public PageManager::Impl {
         if (Common::IsWriteError(context)) {
             return rasterizer->InvalidateMemory(addr, size, is_gpu_thread);
         } else {
-            return rasterizer->ReadMemory(addr, size, is_gpu_thread);
+            if (!Common::FarpointProbe::Enabled()) {
+                return rasterizer->ReadMemory(addr, size, is_gpu_thread);
+            }
+            const auto start = Common::FarpointProbe::Clock::now();
+            const bool handled = rasterizer->ReadMemory(addr, size, is_gpu_thread);
+            if (handled) {
+                const auto rip = reinterpret_cast<u64>(Common::GetRip(context));
+                u64 stack_hint = 0;
+#ifdef _WIN32
+                // first eboot code address on the guest stack: usually the caller of the read
+                const u64 base = MemoryPatcher::g_eboot_address;
+                const u64 end = base + MemoryPatcher::g_eboot_image_size;
+                const auto* rsp = reinterpret_cast<const u64*>(
+                    static_cast<EXCEPTION_POINTERS*>(context)->ContextRecord->Rsp);
+                for (int i = 0; base != 0 && i < 32; ++i) {
+                    if (rsp[i] > base && rsp[i] < end && rsp[i] != rip) {
+                        stack_hint = rsp[i];
+                        break;
+                    }
+                }
+#endif
+                Common::FarpointProbe::AddGuestReadFault(rip, stack_hint, addr, start);
+            }
+            return handled;
         }
         return false;
     }

@@ -4,6 +4,7 @@
 #include <boost/container/static_vector.hpp>
 #include <chrono>
 
+#include "common/farpoint_probe.h"
 #include "shader_recompiler/resource.h"
 #include "video_core/renderer_vulkan/vk_instance.h"
 #include "video_core/renderer_vulkan/vk_pipeline_cache.h"
@@ -34,6 +35,7 @@ vk::Pipeline Pipeline::Handle() const {
             std::chrono::steady_clock::now() - start).count();
         LOG_INFO(Render_Vulkan, "Async pipeline bind wait {:.3f} ms {}", wait_ms,
                  GetDebugString());
+        Common::FarpointProbe::AddPipelineCompile(start, false);
     }
     return *pipeline;
 }

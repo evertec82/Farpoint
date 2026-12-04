@@ -13,6 +13,7 @@
 #endif
 #include <xxhash.h>
 
+#include "common/farpoint_probe.h"
 #include "common/slow_operation.h"
 #include "common/assert.h"
 #include "common/debug.h"
@@ -165,6 +166,13 @@ void TextureCache::ProcessDownloadImages() {
             continue;
         }
         ++images;
+        {
+            const Image& probe_image = slot_images[image_id];
+            Common::FarpointProbe::AddImageReadback(
+                probe_image.info.guest_address, probe_image.info.size.width,
+                probe_image.info.size.height, probe_image.info.num_bits,
+                !probe_image.usage.render_target);
+        }
         const auto& size = slot_images[image_id].info.size;
         single_pixels += size.width == 1 && size.height == 1 && size.depth == 1;
         if (grouped) {
@@ -181,6 +189,9 @@ void TextureCache::ProcessDownloadImages() {
         }
     }
     download_images.clear();
+    if (images != 0) {
+        Common::FarpointProbe::AddWait(Common::FarpointProbe::Wait::ImageReadback, start);
+    }
     if (timing && images != 0) {
         static auto report_start = start;
         static u64 batches = 0, total_images = 0, total_bytes = 0, total_single_pixels = 0;

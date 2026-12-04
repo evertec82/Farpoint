@@ -1,0 +1,291 @@
+// SPDX-FileCopyrightText: Copyright 2026 shadPS4 Emulator Project
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+// Farpoint pacing probe (diagnostic build, Dec 2026).
+//
+// Finds out why the title delivers 50-57 frames a second in the open world while the headset runs at 72.
+// It ties every slow frame to what the emulator was waiting on during it:
+//  - the GPU command processor waiting for the GPU to finish so it can read images back to guest memory,
+//  - the GPU command processor waiting for GPU-written buffers to be copied back (guest CPU reads them),
+//  - guest (game) threads blocked on a read fault of GPU-written memory, with the guest code address of the read,
+//  - new graphics/compute pipelines being created, or the first draw waiting for an asynchronous compile.
+// Output, all in shad_log.txt under [Render.Vulkan]: one "Probe:" summary every 10 seconds, and one "Probe spike:" line for
+// each frame longer than 25 ms (first 300 per session, all are counted).
+// Off with SHADPS4_FARPOINT_PROBE=0. The cost is a mutex and a few counters per readback, fault and frame.
+
+#pragma once
+
+#include <algorithm>
+#include <chrono>
+#include <cstdint>
+#include <cstdlib>
+#include <map>
+#include <mutex>
+#include <string>
+#include <tuple>
+#include <vector>
+#include <fmt/format.h>
+#include "common/logging/log.h"
+#include "common/types.h"
+#include "common/memory_patcher.h"
+#include "common/thread.h"
+
+namespace Common::FarpointProbe {
+
+using Clock = std::chrono::steady_clock;
+
+inline bool Enabled() {
+    static const bool on = [] {
+        const char* value = std::getenv("SHADPS4_FARPOINT_PROBE");
+        return value == nullptr || value[0] != '0';
+    }();
+    return on;
+}
+
+enum class Wait : int { ImageReadback = 0, BufferReadback = 1 };
+
+inline double Ms(Clock::duration d) {
+    return std::chrono::duration<double, std::milli>(d).count();
+}
+
+struct FaultSite {
+    u64 count{};
+    double ms{};
+    double max_ms{};
+    u64 caller{};
+    u64 last_address{};
+    std::string thread;
+};
+
+struct State {
+    std::mutex mutex;
+    Clock::time_point period_start = Clock::now();
+    Clock::time_point last_flip{};
+    // since the last flip
+    double frame_wait_ms[2]{};
+    u64 frame_wait_n[2]{};
+    double frame_fault_ms{};
+    u64 frame_faults{};
+    u64 frame_fault_top_rip{};
+    double frame_fault_top_ms{};
+    u64 frame_compiles{};
+    double frame_compile_ms{};
+    // this period
+    std::vector<double> intervals;
+    u64 spikes{};
+    double wait_ms[2]{};
+    double wait_max[2]{};
+    u64 wait_n[2]{};
+    std::map<u64, FaultSite> faults;
+    double fault_ms{};
+    u64 fault_n{};
+    std::map<std::tuple<u64, u32, u32, u32, bool>, u64> images;
+    u64 image_n{};
+    u64 compiles{};
+    double compile_ms{};
+    double compile_max{};
+    // session
+    u64 spikes_logged{};
+};
+
+inline State& Get() {
+    static State state;
+    return state;
+}
+
+inline std::string Where(u64 address) {
+    const u64 base = MemoryPatcher::g_eboot_address;
+    const u64 size = MemoryPatcher::g_eboot_image_size;
+    if (base != 0 && address >= base && address < base + size) {
+        return fmt::format("eboot+{:#x}", address - base);
+    }
+    return fmt::format("{:#x}", address);
+}
+
+// GPU command processor: time spent waiting for the GPU so a readback can complete
+inline void AddWait(Wait kind, Clock::time_point start) {
+    if (!Enabled()) {
+        return;
+    }
+    const double ms = Ms(Clock::now() - start);
+    auto& s = Get();
+    std::scoped_lock lk{s.mutex};
+    const int k = static_cast<int>(kind);
+    s.frame_wait_ms[k] += ms;
+    ++s.frame_wait_n[k];
+    s.wait_ms[k] += ms;
+    s.wait_max[k] = std::max(s.wait_max[k], ms);
+    ++s.wait_n[k];
+}
+
+// an image queued for readback to guest memory
+inline void AddImageReadback(u64 guest_address, u32 width, u32 height, u32 bits, bool storage) {
+    if (!Enabled()) {
+        return;
+    }
+    auto& s = Get();
+    std::scoped_lock lk{s.mutex};
+    ++s.images[{guest_address, width, height, bits, storage}];
+    ++s.image_n;
+}
+
+// a guest thread read GPU-written memory and had to wait for it to be copied back
+inline void AddGuestReadFault(u64 rip, u64 caller, u64 address, Clock::time_point start) {
+    if (!Enabled()) {
+        return;
+    }
+    const double ms = Ms(Clock::now() - start);
+    auto& s = Get();
+    std::scoped_lock lk{s.mutex};
+    auto& site = s.faults[rip];
+    ++site.count;
+    site.ms += ms;
+    site.max_ms = std::max(site.max_ms, ms);
+    site.caller = caller;
+    site.last_address = address;
+    if (site.thread.empty()) {
+        site.thread = Common::GetCurrentThreadName();
+    }
+    s.fault_ms += ms;
+    ++s.fault_n;
+    s.frame_fault_ms += ms;
+    ++s.frame_faults;
+    if (ms > s.frame_fault_top_ms) {
+        s.frame_fault_top_ms = ms;
+        s.frame_fault_top_rip = rip;
+    }
+}
+
+// GPU command processor: time spent creating a new pipeline (shader translation, plus the driver compile when it
+// is not asynchronous). new_pipeline = false for the wait at the first draw for an asynchronous compile to finish.
+inline void AddPipelineCompile(Clock::time_point start, bool new_pipeline = true) {
+    if (!Enabled()) {
+        return;
+    }
+    const double ms = Ms(Clock::now() - start);
+    auto& s = Get();
+    std::scoped_lock lk{s.mutex};
+    s.compiles += new_pipeline;
+    s.compile_ms += ms;
+    s.compile_max = std::max(s.compile_max, ms);
+    s.frame_compiles += new_pipeline;
+    s.frame_compile_ms += ms;
+}
+
+inline double Percentile(std::vector<double>& v, double p) {
+    if (v.empty()) {
+        return 0.0;
+    }
+    const size_t i = std::min(v.size() - 1, static_cast<size_t>(p * (v.size() - 1) + 0.5));
+    std::nth_element(v.begin(), v.begin() + i, v.end());
+    return v[i];
+}
+
+inline void Report(State& s, Clock::time_point now) {
+    const double seconds = std::chrono::duration<double>(now - s.period_start).count();
+    auto& iv = s.intervals;
+    const size_t frames = iv.size();
+    const double max_iv = iv.empty() ? 0.0 : *std::max_element(iv.begin(), iv.end());
+    const double p50 = Percentile(iv, 0.50), p95 = Percentile(iv, 0.95), p99 = Percentile(iv, 0.99);
+    LOG_INFO(Render_Vulkan,
+             "Probe: {:.1f} s, {} game frames ({:.1f}/s), frame time p50 {:.1f} ms, p95 {:.1f} ms, "
+             "p99 {:.1f} ms, max {:.1f} ms, {} frames over 25 ms",
+             seconds, frames, frames / std::max(seconds, 0.001), p50, p95, p99, max_iv, s.spikes);
+    LOG_INFO(Render_Vulkan,
+             "Probe: GPU thread waited for image readbacks {} times, {:.1f} ms (max {:.1f}); for "
+             "buffer readbacks {} times, {:.1f} ms (max {:.1f})",
+             s.wait_n[0], s.wait_ms[0], s.wait_max[0], s.wait_n[1], s.wait_ms[1], s.wait_max[1]);
+    LOG_INFO(Render_Vulkan,
+             "Probe: game threads blocked reading GPU-written memory {} times, {:.1f} ms total, "
+             "from {} code sites",
+             s.fault_n, s.fault_ms, s.faults.size());
+    std::vector<std::pair<u64, FaultSite*>> sites;
+    for (auto& [rip, site] : s.faults) {
+        sites.emplace_back(rip, &site);
+    }
+    std::sort(sites.begin(), sites.end(),
+              [](const auto& a, const auto& b) { return a.second->ms > b.second->ms; });
+    for (size_t i = 0; i < sites.size() && i < 10; ++i) {
+        const auto& [rip, site] = sites[i];
+        LOG_INFO(Render_Vulkan,
+                 "Probe:   read at {} (caller {}) on {}: {} times, {:.1f} ms, max {:.1f} ms, last "
+                 "address {:#x}",
+                 Where(rip), Where(site->caller), site->thread, site->count, site->ms, site->max_ms,
+                 site->last_address);
+    }
+    LOG_INFO(Render_Vulkan, "Probe: {} image readbacks of {} different images", s.image_n, s.images.size());
+    std::vector<std::pair<u64, std::tuple<u64, u32, u32, u32, bool>>> imgs;
+    for (auto& [key, count] : s.images) {
+        imgs.emplace_back(count, key);
+    }
+    std::sort(imgs.begin(), imgs.end(),
+              [](const auto& a, const auto& b) { return a.first > b.first; });
+    for (size_t i = 0; i < imgs.size() && i < 8; ++i) {
+        const auto& [count, key] = imgs[i];
+        const auto& [addr, w, h, bits, storage] = key;
+        LOG_INFO(Render_Vulkan, "Probe:   image {:#x} {}x{} {} bits ({}): {} readbacks", addr, w, h, bits,
+                 storage ? "storage" : "render target", count);
+    }
+    LOG_INFO(Render_Vulkan, "Probe: {} new pipelines, GPU thread spent {:.1f} ms creating or waiting for them (max {:.1f})", s.compiles,
+             s.compile_ms, s.compile_max);
+
+    s.period_start = now;
+    iv.clear();
+    s.spikes = 0;
+    for (int k = 0; k < 2; ++k) {
+        s.wait_ms[k] = s.wait_max[k] = 0.0;
+        s.wait_n[k] = 0;
+    }
+    s.faults.clear();
+    s.fault_ms = 0.0;
+    s.fault_n = 0;
+    s.images.clear();
+    s.image_n = 0;
+    s.compiles = 0;
+    s.compile_ms = s.compile_max = 0.0;
+}
+
+// the game submitted a frame (main video port)
+inline void OnFlip() {
+    if (!Enabled()) {
+        return;
+    }
+    const auto now = Clock::now();
+    auto& s = Get();
+    std::scoped_lock lk{s.mutex};
+    if (s.last_flip != Clock::time_point{}) {
+        const double interval = Ms(now - s.last_flip);
+        s.intervals.push_back(interval);
+        if (interval > 25.0) {
+            ++s.spikes;
+            if (s.spikes_logged < 300) {
+                ++s.spikes_logged;
+                LOG_INFO(Render_Vulkan,
+                         "Probe spike: frame took {:.1f} ms. GPU thread waited {:.1f} ms on image "
+                         "readbacks ({}) and {:.1f} ms on buffer readbacks ({}); game threads "
+                         "blocked {:.1f} ms on {} reads of GPU memory (longest {:.1f} ms at {}); "
+                         "{} new pipelines ({:.1f} ms)",
+                         interval, s.frame_wait_ms[0], s.frame_wait_n[0], s.frame_wait_ms[1],
+                         s.frame_wait_n[1], s.frame_fault_ms, s.frame_faults,
+                         s.frame_fault_top_ms,
+                         s.frame_faults ? Where(s.frame_fault_top_rip) : std::string{"-"},
+                         s.frame_compiles, s.frame_compile_ms);
+            }
+        }
+    }
+    s.last_flip = now;
+    for (int k = 0; k < 2; ++k) {
+        s.frame_wait_ms[k] = 0.0;
+        s.frame_wait_n[k] = 0;
+    }
+    s.frame_fault_ms = s.frame_fault_top_ms = 0.0;
+    s.frame_faults = 0;
+    s.frame_fault_top_rip = 0;
+    s.frame_compiles = 0;
+    s.frame_compile_ms = 0.0;
+    if (now - s.period_start >= std::chrono::seconds{10}) {
+        Report(s, now);
+    }
+}
+
+} // namespace Common::FarpointProbe
