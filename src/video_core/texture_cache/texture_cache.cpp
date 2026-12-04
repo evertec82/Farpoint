@@ -193,14 +193,17 @@ void TextureCache::ProcessDownloadImages() {
             if (image.usage.render_target && !info.props.is_block && info.size.width == 1 &&
                 info.size.height == 1 && info.size.depth == 1 && info.resources.layers == 1) {
                 if (pixel_mode == PixelReadback::Skip || pixel_mode == PixelReadback::Gpu) {
+                    const u32 pixel_bytes = info.num_bits / 8;
                     if (pixel_mode == PixelReadback::Gpu && gpu_pixels.size() < 16 &&
                         std::ranges::find(gpu_pixels, std::pair<VAddr, u32>{
-                                                          info.guest_address, info.guest_size}) ==
+                                                          info.guest_address, pixel_bytes}) ==
                             gpu_pixels.end()) {
-                        gpu_pixels.emplace_back(info.guest_address, info.guest_size);
+                        gpu_pixels.emplace_back(info.guest_address, pixel_bytes);
                         LOG_INFO(Render_Vulkan,
-                                 "Single-pixel render target {:#x} ({} bytes) stays on the GPU",
-                                 info.guest_address, info.guest_size);
+                                 "Single-pixel render target {:#x} ({} bytes, {} in memory, "
+                                 "tiled {}) stays on the GPU",
+                                 info.guest_address, pixel_bytes, info.guest_size,
+                                 bool(info.props.is_tiled));
                     }
                     if (True(image.flags & ImageFlagBits::GpuModified)) {
                         Common::FarpointProbe::AddAsyncImageReadback(info.guest_address,
@@ -957,6 +960,12 @@ void TextureCache::RefreshImage(Image& image) {
         image.hash = hash;
     }
 
+    if (HasGpuPixels() && image.info.size.width == 1 && image.info.size.height == 1) {
+        ForEachGpuPixel(image.info.guest_address, 1, [&](VAddr, u32) {
+            Common::FarpointProbe::AddPixelOutcome(Common::FarpointProbe::PixelOutcome::Refreshed,
+                                                   static_cast<u32>(image.flags));
+        });
+    }
     const u32 num_layers = image.info.resources.layers;
     const u32 num_mips = image.info.resources.levels;
     const bool is_gpu_modified = True(image.flags & ImageFlagBits::GpuModified);

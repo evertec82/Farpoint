@@ -107,7 +107,6 @@ struct WatchHit {
 };
 inline WatchHit g_watch_hits[64];
 inline std::atomic<u64> g_watch_total{};
-inline std::atomic<u64> g_pixel_copies{};
 inline std::atomic<u64> g_pixel_reads{};
 
 // a buffer binding that reads memory of a single-pixel render target kept on the GPU
@@ -115,10 +114,15 @@ inline void AddPixelRead() {
     g_pixel_reads.fetch_add(1, std::memory_order_relaxed);
 }
 
-// a single-pixel render target copied on the GPU into a buffer that reads its memory
-inline void AddPixelCopy() {
-    g_pixel_copies.fetch_add(1, std::memory_order_relaxed);
+// what happened to such a binding, and re-uploads of the kept pixel from (stale) guest memory
+enum class PixelOutcome : int { Copied, Outside, NoImage, NotNewer, Refreshed, Count };
+inline std::atomic<u64> g_pixel_outcomes[static_cast<int>(PixelOutcome::Count)]{};
+inline std::atomic<u32> g_pixel_flags[static_cast<int>(PixelOutcome::Count)]{};
+inline void AddPixelOutcome(PixelOutcome outcome, u32 image_flags) {
+    g_pixel_outcomes[static_cast<int>(outcome)].fetch_add(1, std::memory_order_relaxed);
+    g_pixel_flags[static_cast<int>(outcome)].store(image_flags, std::memory_order_relaxed);
 }
+
 inline std::atomic<u64> g_watch_address{};
 inline std::atomic<int> g_watch_state{}; // 0 not started, 1 armed, 2 finished
 inline u64 g_host_base{};
@@ -333,12 +337,20 @@ inline void Report(State& s, Clock::time_point now) {
                      ThreadNameOf(hit.tid.load()), hit.count.load());
         }
     }
-    if (const u64 reads = g_pixel_reads.exchange(0), copies = g_pixel_copies.exchange(0);
-        reads != 0 || copies != 0) {
+    if (const u64 reads = g_pixel_reads.exchange(0); reads != 0 ||
+                                                      g_pixel_outcomes[4].load() != 0) {
+        u64 n[5];
+        u32 f[5];
+        for (int i = 0; i < 5; ++i) {
+            n[i] = g_pixel_outcomes[i].exchange(0);
+            f[i] = g_pixel_flags[i].load();
+        }
         LOG_INFO(Render_Vulkan,
-                 "Probe: {} buffer bindings read a single-pixel render target kept on the GPU; "
-                 "{} GPU copies made for them",
-                 reads, copies);
+                 "Probe: {} buffer bindings read a kept single-pixel render target: {} copied on "
+                 "the GPU (flags {:#x}), {} did not cover the pixel, {} found no image, {} skipped "
+                 "as not newer (flags {:#x}); {} re-uploads of the kept pixel from guest memory "
+                 "(flags {:#x})",
+                 reads, n[0], f[0], n[1], n[2], n[3], f[3], n[4], f[4]);
     }
     LOG_INFO(Render_Vulkan, "Probe: {} new pipelines, GPU thread spent {:.1f} ms creating or waiting for them (max {:.1f})", s.compiles,
              s.compile_ms, s.compile_max);

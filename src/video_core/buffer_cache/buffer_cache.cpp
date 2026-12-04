@@ -225,20 +225,47 @@ std::pair<const Buffer*, u64> BufferCache::ObtainBuffer(VAddr device_addr, u32 s
             EnsureResident(arena, first_block, last_block);
             SynchronizeMemory(arena, device_addr, size, false, is_texel_buffer);
             texture_cache.ForEachGpuPixel(device_addr, size, [&](VAddr address, u32 bytes) {
-                const ImageId image_id = texture_cache.FindImageFromRange(address, bytes);
-                if (!image_id) {
+                using Common::FarpointProbe::PixelOutcome;
+                if (address < device_addr || address + bytes > device_addr + size) {
+                    Common::FarpointProbe::AddPixelOutcome(PixelOutcome::Outside, 0);
                     return;
                 }
-                Image& image = texture_cache.GetImage(image_id);
-                const auto& info = image.info;
-                if (info.guest_address != address || !image.usage.render_target ||
-                    info.size.width != 1 || info.size.height != 1 ||
-                    False(image.flags & ImageFlagBits::GpuModified)) {
+                Image* pixel = nullptr;
+                texture_cache.ForEachImageWithAddress(address, [&](ImageId, Image& image) {
+                    const auto& info = image.info;
+                    if (pixel == nullptr && info.guest_address == address &&
+                        image.usage.render_target && info.size.width == 1 &&
+                        info.size.height == 1 && info.num_bits / 8 == bytes) {
+                        pixel = &image;
+                    }
+                });
+                if (pixel == nullptr) {
+                    Common::FarpointProbe::AddPixelOutcome(PixelOutcome::NoImage, 0);
                     return;
                 }
-                if (CopyImageToArena(arena, image)) {
-                    Common::FarpointProbe::AddPixelCopy();
+                const u32 flags = static_cast<u32>(pixel->flags);
+                if (False(pixel->flags & ImageFlagBits::GpuModified) ||
+                    True(pixel->flags & ImageFlagBits::GpuDirty)) {
+                    // the buffer cache or guest memory holds the newer data
+                    Common::FarpointProbe::AddPixelOutcome(PixelOutcome::NotNewer, flags);
+                    return;
                 }
+                // the pixel itself, straight into the buffer where the guest expects it
+                const vk::BufferImageCopy copy = {
+                    .bufferOffset = arena->Offset(address),
+                    .bufferRowLength = 0,
+                    .bufferImageHeight = 0,
+                    .imageSubresource{
+                        .aspectMask = vk::ImageAspectFlagBits::eColor,
+                        .mipLevel = 0,
+                        .baseArrayLayer = 0,
+                        .layerCount = 1,
+                    },
+                    .imageOffset = {0, 0, 0},
+                    .imageExtent = {1, 1, 1},
+                };
+                runtime.DownloadImage(pixel, arena, std::span{&copy, 1});
+                Common::FarpointProbe::AddPixelOutcome(PixelOutcome::Copied, flags);
             });
             return {arena, arena->Offset(device_addr)};
         }
