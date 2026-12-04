@@ -166,11 +166,14 @@ void TextureCache::ProcessDownloadImages() {
     //           buffer, filled from guest memory by BufferCache::ObtainBuffer)
     //           (tested 4 Dec, patches 08-10: the image is freed and re-created between
     //           being rendered and being read, so most reads find nothing to copy from)
-    // Defaults to wait.
+    // 4 Dec, patches 12-13: nothing reads the copy (no CPU access through any mapping, no RAM
+    // upload covers it). The waiting copy only mattered because its GPU wait made the next
+    // end-of-pipe fence honest; liverpool.cpp now does that itself (SHADPS4_HONEST_EOP).
+    // Defaults to skip.
     enum class PixelReadback { Wait, Async, Skip, Gpu };
     static const PixelReadback pixel_mode = [] {
         const char* value = std::getenv("SHADPS4_PIXEL_READBACKS");
-        const std::string_view mode = value != nullptr ? value : "wait";
+        const std::string_view mode = value != nullptr ? value : "skip";
         const PixelReadback result = mode == "wait"    ? PixelReadback::Wait
                                      : mode == "async" ? PixelReadback::Async
                                      : mode == "skip"  ? PixelReadback::Skip

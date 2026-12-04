@@ -91,6 +91,9 @@ struct State {
     // emulator reads of guest RAM that cover a read-back 1x1 render target, keyed by
     // (site, pixel, address, size, written, texel)
     std::map<std::tuple<int, u64, u64, u64, bool, bool>, u64> backing_reads;
+    u64 eop_n{};
+    double eop_ms{};
+    double eop_max{};
     u64 compiles{};
     double compile_ms{};
     double compile_max{};
@@ -291,6 +294,19 @@ inline void AddBackingRead(int site, u64 address, u64 size, bool written, bool t
     ++s.backing_reads[{site, pixel, address, size, written, texel}];
 }
 
+// an end-of-pipe fence signalled once the GPU really got there; queued = when it was read
+inline void AddHonestEop(Clock::time_point queued) {
+    if (!Enabled()) {
+        return;
+    }
+    const double ms = Ms(Clock::now() - queued);
+    auto& s = Get();
+    std::scoped_lock lk{s.mutex};
+    ++s.eop_n;
+    s.eop_ms += ms;
+    s.eop_max = std::max(s.eop_max, ms);
+}
+
 inline void AddPipelineCompile(Clock::time_point start, bool new_pipeline = true) {
     if (!Enabled()) {
         return;
@@ -465,6 +481,14 @@ inline void Report(State& s, Clock::time_point now) {
                      Sites[site], address, size, pixel, written, texel, count);
         }
         s.backing_reads.clear();
+    }
+    if (s.eop_n != 0) {
+        LOG_INFO(Render_Vulkan,
+                 "Probe: {} end-of-pipe fences signalled when the GPU got there, on average "
+                 "{:.2f} ms after being read (max {:.1f})",
+                 s.eop_n, s.eop_ms / s.eop_n, s.eop_max);
+        s.eop_n = 0;
+        s.eop_ms = s.eop_max = 0.0;
     }
     LOG_INFO(Render_Vulkan, "Probe: {} new pipelines, GPU thread spent {:.1f} ms creating or waiting for them (max {:.1f})", s.compiles,
              s.compile_ms, s.compile_max);

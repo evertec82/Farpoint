@@ -1,10 +1,13 @@
 // SPDX-FileCopyrightText: Copyright 2024-2026 shadPS4 Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+#include <chrono>
+#include <cstdlib>
 #include <boost/preprocessor/stringize.hpp>
 
 #include "common/assert.h"
 #include "common/debug.h"
+#include "common/farpoint_probe.h"
 #include "common/polyfill_thread.h"
 #include "common/thread.h"
 #include "core/debug_state.h"
@@ -681,12 +684,39 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<c
                 if (rasterizer) {
                     rasterizer->OnFence();
                 }
-                event_eop->SignalFence(
-                    [](void* address, u64 data, u32 num_bytes) {
-                        auto* memory = Core::Memory::Instance();
-                        ASSERT(memory->TryWriteBacking(address, &data, num_bytes));
-                    },
-                    [] { Platform::IrqC::Instance()->Signal(Platform::InterruptId::GfxEop); });
+                const auto write_mem = [](void* address, u64 data, u32 num_bytes) {
+                    auto* memory = Core::Memory::Instance();
+                    ASSERT(memory->TryWriteBacking(address, &data, num_bytes));
+                };
+                const auto signal_irq = [] {
+                    Platform::IrqC::Instance()->Signal(Platform::InterruptId::GfxEop);
+                };
+                // An end-of-pipe fence tells the title the GPU has finished everything before it.
+                // Written right here, it is signalled when the command is *read*, possibly long
+                // before the GPU gets there; the title then reuses memory the GPU still needs.
+                // (Farpoint: its exposure went wrong whenever nothing else happened to make the
+                // GPU thread wait for the GPU first.) With SHADPS4_HONEST_EOP on (the default)
+                // the fence is signalled by the scheduler's priority thread once the GPU has
+                // really reached it, and the work is submitted now so the GPU gets there.
+                static const bool honest_eop = [] {
+                    const char* value = std::getenv("SHADPS4_HONEST_EOP");
+                    const bool on = value == nullptr || value[0] != '0';
+                    LOG_INFO(Render_Vulkan, "End-of-pipe fences signalled when the GPU is done: {}",
+                             on);
+                    return on;
+                }();
+                if (rasterizer && honest_eop) {
+                    const PM4CmdEventWriteEop packet = *event_eop;
+                    const auto queued = std::chrono::steady_clock::now();
+                    auto& scheduler = rasterizer->GetScheduler();
+                    scheduler.DeferPriorityOperation([packet, write_mem, signal_irq, queued] {
+                        packet.SignalFence(write_mem, signal_irq);
+                        Common::FarpointProbe::AddHonestEop(queued);
+                    });
+                    scheduler.Flush();
+                } else {
+                    event_eop->SignalFence(write_mem, signal_irq);
+                }
                 break;
             }
             case PM4ItOpcode::DmaData: {
