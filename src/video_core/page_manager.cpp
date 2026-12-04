@@ -2,6 +2,8 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 #include <algorithm>
+#include <chrono>
+#include <thread>
 #include <utility>
 #include "common/adaptive_mutex.h"
 #include "common/assert.h"
@@ -23,6 +25,7 @@
 #include "common/adaptive_mutex.h"
 #else
 #include <windows.h>
+#include <tlhelp32.h>
 #endif
 
 #ifdef __linux__
@@ -507,3 +510,114 @@ void PageManager::UpdatePageWatchersForRegion(VAddr base_addr, const Bounds& bou
 }
 
 } // namespace VideoCore
+
+// Farpoint probe read watch (see common/farpoint_probe.h).
+namespace Common::FarpointProbe {
+
+#ifdef _WIN32
+namespace {
+
+LONG CALLBACK WatchHandler(PEXCEPTION_POINTERS info) {
+    if (info->ExceptionRecord->ExceptionCode != EXCEPTION_SINGLE_STEP ||
+        g_watch_state.load(std::memory_order_relaxed) != 1) {
+        return EXCEPTION_CONTINUE_SEARCH;
+    }
+    auto* context = info->ContextRecord;
+    if ((context->Dr6 & 1) == 0) {
+        return EXCEPTION_CONTINUE_SEARCH;
+    }
+    // A data breakpoint stops after the access: Rip is the instruction after the one that did it.
+    RecordWatchHit(context->Rip, GetCurrentThreadId());
+    context->Dr6 = 0;
+    return EXCEPTION_CONTINUE_EXECUTION;
+}
+
+void ApplyToAllThreads(u64 address, bool arm) {
+    const DWORD self = GetCurrentThreadId();
+    const DWORD process = GetCurrentProcessId();
+    HANDLE snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
+    if (snapshot == INVALID_HANDLE_VALUE) {
+        return;
+    }
+    THREADENTRY32 entry{.dwSize = sizeof(THREADENTRY32)};
+    for (BOOL ok = Thread32First(snapshot, &entry); ok; ok = Thread32Next(snapshot, &entry)) {
+        if (entry.th32OwnerProcessID != process || entry.th32ThreadID == self) {
+            continue;
+        }
+        HANDLE thread = OpenThread(THREAD_GET_CONTEXT | THREAD_SET_CONTEXT | THREAD_SUSPEND_RESUME,
+                                   FALSE, entry.th32ThreadID);
+        if (thread == nullptr) {
+            continue;
+        }
+        if (SuspendThread(thread) != static_cast<DWORD>(-1)) {
+            CONTEXT context{};
+            context.ContextFlags = CONTEXT_DEBUG_REGISTERS;
+            if (GetThreadContext(thread, &context)) {
+                // slot 0, read or write (RW0 = 11), 8 bytes (LEN0 = 10)
+                constexpr DWORD64 Bits = (1ull << 0) | (3ull << 16) | (2ull << 18);
+                constexpr DWORD64 Mask = (3ull << 0) | (3ull << 16) | (3ull << 18);
+                if (arm) {
+                    context.Dr0 = address & ~7ull;
+                    context.Dr7 = (context.Dr7 & ~Mask) | Bits;
+                } else if (context.Dr0 == (address & ~7ull)) {
+                    context.Dr0 = 0;
+                    context.Dr7 &= ~Mask;
+                }
+                SetThreadContext(thread, &context);
+            }
+            ResumeThread(thread);
+        }
+        CloseHandle(thread);
+    }
+    CloseHandle(snapshot);
+}
+
+} // namespace
+
+void StartReadWatch(u64 address) {
+    const auto* dos = reinterpret_cast<const IMAGE_DOS_HEADER*>(GetModuleHandleW(nullptr));
+    const auto* nt = reinterpret_cast<const IMAGE_NT_HEADERS*>(
+        reinterpret_cast<const u8*>(dos) + dos->e_lfanew);
+    g_host_base = reinterpret_cast<u64>(dos);
+    g_host_size = nt->OptionalHeader.SizeOfImage;
+    AddVectoredExceptionHandler(1, WatchHandler);
+    std::thread([address] {
+        Common::SetCurrentThreadName("FarpointProbeWatch");
+        // threads keep being created, so the watch is re-applied every 2 seconds for 2 minutes
+        for (int i = 0; i < 60; ++i) {
+            ApplyToAllThreads(address, true);
+            std::this_thread::sleep_for(std::chrono::seconds{2});
+        }
+        g_watch_state.store(2);
+        ApplyToAllThreads(address, false);
+        LOG_INFO(Render_Vulkan, "Probe watch: finished, {:#x} accessed {} times", address,
+                 g_watch_total.load());
+    }).detach();
+}
+
+std::string ThreadNameOf(u32 tid) {
+    std::string result = fmt::format("thread {}", tid);
+    HANDLE thread = OpenThread(THREAD_QUERY_LIMITED_INFORMATION, FALSE, tid);
+    if (thread == nullptr) {
+        return result;
+    }
+    PWSTR name{};
+    if (SUCCEEDED(GetThreadDescription(thread, &name)) && name != nullptr && name[0] != 0) {
+        char buffer[128]{};
+        WideCharToMultiByte(CP_UTF8, 0, name, -1, buffer, sizeof(buffer) - 1, nullptr, nullptr);
+        result = fmt::format("{} ({})", buffer, tid);
+    }
+    if (name != nullptr) {
+        LocalFree(name);
+    }
+    CloseHandle(thread);
+    return result;
+}
+#else
+void StartReadWatch(u64) {}
+std::string ThreadNameOf(u32 tid) {
+    return fmt::format("thread {}", tid);
+}
+#endif
+
+} // namespace Common::FarpointProbe

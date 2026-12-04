@@ -16,6 +16,7 @@
 #pragma once
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cstdint>
 #include <cstdlib>
@@ -96,11 +97,51 @@ inline State& Get() {
     return state;
 }
 
+// Read watch (Windows only): a hardware data breakpoint on the most read-back single-pixel render target, armed on
+// every thread for two minutes, to find out who reads it from memory. Hits are recorded from the exception handler,
+// so without locks.
+struct WatchHit {
+    std::atomic<u64> rip{};
+    std::atomic<u64> count{};
+    std::atomic<u32> tid{};
+};
+inline WatchHit g_watch_hits[64];
+inline std::atomic<u64> g_watch_total{};
+inline std::atomic<u64> g_watch_address{};
+inline std::atomic<int> g_watch_state{}; // 0 not started, 1 armed, 2 finished
+inline u64 g_host_base{};
+inline u64 g_host_size{};
+
+// defined in video_core/page_manager.cpp
+void StartReadWatch(u64 address);
+std::string ThreadNameOf(u32 tid);
+
+inline void RecordWatchHit(u64 rip, u32 tid) {
+    g_watch_total.fetch_add(1, std::memory_order_relaxed);
+    for (auto& hit : g_watch_hits) {
+        u64 current = hit.rip.load(std::memory_order_acquire);
+        if (current == 0) {
+            if (hit.rip.compare_exchange_strong(current, rip)) {
+                hit.tid.store(tid, std::memory_order_relaxed);
+                hit.count.fetch_add(1, std::memory_order_relaxed);
+                return;
+            }
+        }
+        if (current == rip) {
+            hit.count.fetch_add(1, std::memory_order_relaxed);
+            return;
+        }
+    }
+}
+
 inline std::string Where(u64 address) {
     const u64 base = MemoryPatcher::g_eboot_address;
     const u64 size = MemoryPatcher::g_eboot_image_size;
     if (base != 0 && address >= base && address < base + size) {
         return fmt::format("eboot+{:#x}", address - base);
+    }
+    if (g_host_base != 0 && address >= g_host_base && address < g_host_base + g_host_size) {
+        return fmt::format("shadps4.exe+{:#x}", address - g_host_base);
     }
     return fmt::format("{:#x}", address);
 }
@@ -246,6 +287,39 @@ inline void Report(State& s, Clock::time_point now) {
         const auto& [addr, w, h, bits, storage] = key;
         LOG_INFO(Render_Vulkan, "Probe:   image {:#x} {}x{} {} bits ({}): {} readbacks", addr, w, h, bits,
                  storage ? "storage" : "render target", count);
+    }
+    if (g_watch_state.load() == 0) {
+        u64 best_address = 0;
+        u64 best_count = 0;
+        for (const auto& [key, count] : s.images) {
+            const auto& [addr, w, h, bits, storage] = key;
+            if (w == 1 && h == 1 && !storage && count > best_count) {
+                best_address = addr;
+                best_count = count;
+            }
+        }
+        if (best_count >= 200) {
+            g_watch_state.store(1);
+            g_watch_address.store(best_address);
+            LOG_INFO(Render_Vulkan,
+                     "Probe watch: arming a read/write watch on {:#x} (read back {} times in this "
+                     "period) on every thread for 2 minutes",
+                     best_address, best_count);
+            StartReadWatch(best_address);
+        }
+    }
+    if (g_watch_state.load() != 0) {
+        LOG_INFO(Render_Vulkan, "Probe watch: {:#x} accessed {} times so far ({})",
+                 g_watch_address.load(), g_watch_total.load(),
+                 g_watch_state.load() == 1 ? "watching" : "finished");
+        for (auto& hit : g_watch_hits) {
+            const u64 rip = hit.rip.load();
+            if (rip == 0) {
+                break;
+            }
+            LOG_INFO(Render_Vulkan, "Probe watch:   from {} on {}: {} times", Where(rip),
+                     ThreadNameOf(hit.tid.load()), hit.count.load());
+        }
     }
     LOG_INFO(Render_Vulkan, "Probe: {} new pipelines, GPU thread spent {:.1f} ms creating or waiting for them (max {:.1f})", s.compiles,
              s.compile_ms, s.compile_max);

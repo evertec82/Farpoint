@@ -160,12 +160,12 @@ void TextureCache::ProcessDownloadImages() {
     //   wait  - copied back while the GPU thread waits for the GPU (the original behaviour)
     //   async - copied back without waiting; lands on the scheduler's priority thread later
     //           (tested 4 Dec: picture washed out and the headset stuttered, so not usable)
-    //   skip  - not copied back at all; the GPU's copy stays the only up-to-date one
-    // This test build defaults to skip.
+    //   skip  - not copied back at all (tested 4 Dec: the same; something reads the copy)
+    // Defaults to wait.
     enum class PixelReadback { Wait, Async, Skip };
     static const PixelReadback pixel_mode = [] {
         const char* value = std::getenv("SHADPS4_PIXEL_READBACKS");
-        const std::string_view mode = value != nullptr ? value : "skip";
+        const std::string_view mode = value != nullptr ? value : "wait";
         const PixelReadback result = mode == "wait"    ? PixelReadback::Wait
                                      : mode == "async" ? PixelReadback::Async
                                                        : PixelReadback::Skip;
