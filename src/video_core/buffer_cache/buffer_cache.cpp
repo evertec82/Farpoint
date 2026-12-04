@@ -270,6 +270,7 @@ std::pair<const Buffer*, u64> BufferCache::ObtainBuffer(VAddr device_addr, u32 s
     if (!is_written && size <= STREAM_THRESHOLD && !IsRegionGpuModified(device_addr, size)) {
         const auto [data, offset] = stream_buffer.Map(size, instance.UniformMinAlignment());
         memory->CopySparseMemory(device_addr, data, size);
+        Common::FarpointProbe::AddBackingRead(1, device_addr, size, false, is_texel_buffer);
         stream_buffer.Commit();
         return {&stream_buffer, offset};
     }
@@ -291,6 +292,7 @@ std::pair<const Buffer*, u64> BufferCache::ObtainBufferForImage(VAddr device_add
     const auto staging = staging_pool.Request(size, VideoCore::MemoryType::HostUncached,
                                               instance.StorageMinAlignment());
     memory->CopySparseMemory(device_addr, staging.mapped, staging.size);
+    Common::FarpointProbe::AddBackingRead(2, device_addr, size, false, false);
     staging.Flush();
     return {staging.buffer, staging.offset};
 }
@@ -440,6 +442,8 @@ bool BufferCache::SynchronizeMemory(const Buffer* arena, VAddr device_addr, u32 
         const auto staging = staging_pool.Request(total_size_bytes, MemoryType::HostUncached);
         for (auto& copy : copies) {
             memory->CopySparseMemory(copy.dstOffset, staging.mapped + copy.srcOffset, copy.size);
+            Common::FarpointProbe::AddBackingRead(3, copy.dstOffset, copy.size, is_written,
+                                                  is_texel_buffer);
             copy.srcOffset += staging.offset;
             copy.dstOffset -= arena->cpu_addr;
         }

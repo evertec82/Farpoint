@@ -88,6 +88,9 @@ struct State {
     // register/free events of 1x1 render target addresses, keyed by
     // (registered, line, address, w, h, bits, format, tiled, usage, flags)
     std::map<std::tuple<bool, u32, u64, u32, u32, u32, u32, bool, u32, u32>, u64> image_events;
+    // emulator reads of guest RAM that cover a read-back 1x1 render target, keyed by
+    // (site, pixel, address, size, written, texel)
+    std::map<std::tuple<int, u64, u64, u64, bool, bool>, u64> backing_reads;
     u64 compiles{};
     double compile_ms{};
     double compile_max{};
@@ -110,6 +113,32 @@ struct WatchHit {
 };
 inline WatchHit g_watch_hits[64];
 inline std::atomic<u64> g_watch_total{};
+// addresses of 1x1 render targets that are read back (set by the texture cache)
+inline std::atomic<u64> g_pixel_addrs[8]{};
+inline void AddPixelAddress(u64 address) {
+    for (auto& slot : g_pixel_addrs) {
+        u64 current = slot.load();
+        if (current == address) {
+            return;
+        }
+        if (current == 0 && slot.compare_exchange_strong(current, address)) {
+            return;
+        }
+    }
+}
+// the 1x1 render target (8-byte pixel) that [address, address + size) covers, or 0
+inline u64 PixelIn(u64 address, u64 size) {
+    for (const auto& slot : g_pixel_addrs) {
+        const u64 pixel = slot.load(std::memory_order_relaxed);
+        if (pixel == 0) {
+            break;
+        }
+        if (pixel < address + size && address < pixel + 8) {
+            return pixel;
+        }
+    }
+    return 0;
+}
 inline std::atomic<u64> g_watch_slot_address[4]{};
 inline std::atomic<u64> g_watch_slot_hits[4]{};
 inline std::atomic<u64> g_watch_selftest{};
@@ -245,6 +274,21 @@ inline void AddImageEvent(bool registered, u32 line, u64 address, u32 width, u32
     auto& s = Get();
     std::scoped_lock lk{s.mutex};
     ++s.image_events[{registered, line, address, width, height, bits, format, tiled, usage, flags}];
+}
+
+// the buffer cache copied guest RAM covering a read-back 1x1 render target to the GPU.
+// site 1: read-only stream buffer, 2: upload for an image (texture), 3: buffer upload
+inline void AddBackingRead(int site, u64 address, u64 size, bool written, bool texel) {
+    if (!Enabled()) {
+        return;
+    }
+    const u64 pixel = PixelIn(address, size);
+    if (pixel == 0) {
+        return;
+    }
+    auto& s = Get();
+    std::scoped_lock lk{s.mutex};
+    ++s.backing_reads[{site, pixel, address, size, written, texel}];
 }
 
 inline void AddPipelineCompile(Clock::time_point start, bool new_pipeline = true) {
@@ -399,6 +443,28 @@ inline void Report(State& s, Clock::time_point now) {
                      usage, flags, count);
         }
         s.image_events.clear();
+    }
+    if (!s.backing_reads.empty()) {
+        std::vector<std::pair<u64, decltype(s.backing_reads)::key_type>> reads;
+        for (const auto& [key, count] : s.backing_reads) {
+            reads.emplace_back(count, key);
+        }
+        std::sort(reads.begin(), reads.end(),
+                  [](const auto& a, const auto& b) { return a.first > b.first; });
+        LOG_INFO(Render_Vulkan, "Probe: guest RAM copies to the GPU covering a 1x1 render target: "
+                                "{} kinds",
+                 reads.size());
+        for (size_t i = 0; i < reads.size() && i < 10; ++i) {
+            const auto& [count, key] = reads[i];
+            const auto& [site, pixel, address, size, written, texel] = key;
+            static constexpr const char* Sites[] = {"?", "read-only stream buffer",
+                                                    "upload for an image", "buffer upload"};
+            LOG_INFO(Render_Vulkan,
+                     "Probe:   {} of {:#x}+{:#x} (covers pixel {:#x}), written {}, texel {}: "
+                     "{} times",
+                     Sites[site], address, size, pixel, written, texel, count);
+        }
+        s.backing_reads.clear();
     }
     LOG_INFO(Render_Vulkan, "Probe: {} new pipelines, GPU thread spent {:.1f} ms creating or waiting for them (max {:.1f})", s.compiles,
              s.compile_ms, s.compile_max);

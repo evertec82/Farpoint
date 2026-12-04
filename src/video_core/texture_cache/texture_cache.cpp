@@ -196,6 +196,7 @@ void TextureCache::ProcessDownloadImages() {
                 watched_pixels.size() < 16 &&
                 std::ranges::find(watched_pixels, info.guest_address) == watched_pixels.end()) {
                 watched_pixels.push_back(info.guest_address);
+                Common::FarpointProbe::AddPixelAddress(info.guest_address);
             }
         }
         if (pixel_mode != PixelReadback::Wait) {
