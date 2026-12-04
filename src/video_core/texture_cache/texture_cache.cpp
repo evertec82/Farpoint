@@ -161,18 +161,23 @@ void TextureCache::ProcessDownloadImages() {
     //   async - copied back without waiting; lands on the scheduler's priority thread later
     //           (tested 4 Dec: picture washed out and the headset stuttered, so not usable)
     //   skip  - not copied back at all (tested 4 Dec: the same; something reads the copy)
-    // Defaults to wait.
-    enum class PixelReadback { Wait, Async, Skip };
+    //   gpu   - not copied back; buffers that read its memory get it copied in on the GPU
+    //           (the 4 Dec read watch saw no CPU access: the reader is a draw's read-only
+    //           buffer, filled from guest memory by BufferCache::ObtainBuffer)
+    // This test build defaults to gpu.
+    enum class PixelReadback { Wait, Async, Skip, Gpu };
     static const PixelReadback pixel_mode = [] {
         const char* value = std::getenv("SHADPS4_PIXEL_READBACKS");
-        const std::string_view mode = value != nullptr ? value : "wait";
+        const std::string_view mode = value != nullptr ? value : "gpu";
         const PixelReadback result = mode == "wait"    ? PixelReadback::Wait
                                      : mode == "async" ? PixelReadback::Async
-                                                       : PixelReadback::Skip;
+                                     : mode == "skip"  ? PixelReadback::Skip
+                                                       : PixelReadback::Gpu;
         LOG_INFO(Render_Vulkan, "Single-pixel render target readbacks: {}",
                  result == PixelReadback::Wait    ? "wait"
                  : result == PixelReadback::Async ? "async"
-                                                  : "skip");
+                 : result == PixelReadback::Skip  ? "skip"
+                                                  : "gpu");
         return result;
     }();
     const auto start = std::chrono::steady_clock::now();
@@ -187,7 +192,16 @@ void TextureCache::ProcessDownloadImages() {
             const auto& info = image.info;
             if (image.usage.render_target && !info.props.is_block && info.size.width == 1 &&
                 info.size.height == 1 && info.size.depth == 1 && info.resources.layers == 1) {
-                if (pixel_mode == PixelReadback::Skip) {
+                if (pixel_mode == PixelReadback::Skip || pixel_mode == PixelReadback::Gpu) {
+                    if (pixel_mode == PixelReadback::Gpu && gpu_pixels.size() < 16 &&
+                        std::ranges::find(gpu_pixels, std::pair<VAddr, u32>{
+                                                          info.guest_address, info.guest_size}) ==
+                            gpu_pixels.end()) {
+                        gpu_pixels.emplace_back(info.guest_address, info.guest_size);
+                        LOG_INFO(Render_Vulkan,
+                                 "Single-pixel render target {:#x} ({} bytes) stays on the GPU",
+                                 info.guest_address, info.guest_size);
+                    }
                     if (True(image.flags & ImageFlagBits::GpuModified)) {
                         Common::FarpointProbe::AddAsyncImageReadback(info.guest_address,
                                                                      info.num_bits);

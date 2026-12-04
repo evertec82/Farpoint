@@ -4,6 +4,8 @@
 #pragma once
 
 #include <mutex>
+#include <utility>
+#include <vector>
 #include <absl/container/flat_hash_map.h>
 #include <absl/container/flat_hash_set.h>
 
@@ -116,6 +118,21 @@ public:
 
     /// Schedules a copy of pending images for download back to CPU memory.
     void ProcessDownloadImages();
+
+    /// Single-pixel render targets that stay on the GPU (SHADPS4_PIXEL_READBACKS=gpu): they are
+    /// not copied back to guest memory; instead the buffer cache copies them on the GPU into any
+    /// buffer that reads their memory. Called on the GPU thread only.
+    bool HasGpuPixels() const {
+        return !gpu_pixels.empty();
+    }
+    template <typename Func>
+    void ForEachGpuPixel(VAddr address, u64 size, Func&& func) const {
+        for (const auto& [pixel_address, pixel_size] : gpu_pixels) {
+            if (pixel_address < address + size && address < pixel_address + pixel_size) {
+                func(pixel_address, pixel_size);
+            }
+        }
+    }
 
     /// Retrieves the image handle of the image with the provided attributes.
     [[nodiscard]] ImageId FindImage(ImageDesc& desc, bool exact_fmt = false);
@@ -368,6 +385,7 @@ private:
     TileManager tile_manager;
     absl::flat_hash_map<u64, SamplerId> samplers;
     absl::flat_hash_set<ImageId> download_images;
+    std::vector<std::pair<VAddr, u32>> gpu_pixels;
     u64 total_used_memory = 0;
     u64 trigger_gc_memory = 0;
     u64 pressure_gc_memory = 0;

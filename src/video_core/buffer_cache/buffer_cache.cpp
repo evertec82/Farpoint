@@ -212,6 +212,37 @@ void BufferCache::DownloadMemory(const Buffer* arena, VAddr device_addr, u64 siz
 
 std::pair<const Buffer*, u64> BufferCache::ObtainBuffer(VAddr device_addr, u32 size,
                                                         bool is_written, bool is_texel_buffer) {
+    // A read of memory holding a single-pixel render target that stays on the GPU: the buffer
+    // gets the pixel copied in on the GPU, after any CPU-side data is uploaded.
+    if (!is_written && texture_cache.HasGpuPixels()) {
+        bool overlaps = false;
+        texture_cache.ForEachGpuPixel(device_addr, size, [&](VAddr, u32) { overlaps = true; });
+        if (overlaps) {
+            Common::FarpointProbe::AddPixelRead();
+            const u64 first_block = device_addr >> block_shift;
+            const u64 last_block = (device_addr + size - 1) >> block_shift;
+            const auto* arena = GetArena(first_block, last_block);
+            EnsureResident(arena, first_block, last_block);
+            SynchronizeMemory(arena, device_addr, size, false, is_texel_buffer);
+            texture_cache.ForEachGpuPixel(device_addr, size, [&](VAddr address, u32 bytes) {
+                const ImageId image_id = texture_cache.FindImageFromRange(address, bytes);
+                if (!image_id) {
+                    return;
+                }
+                Image& image = texture_cache.GetImage(image_id);
+                const auto& info = image.info;
+                if (info.guest_address != address || !image.usage.render_target ||
+                    info.size.width != 1 || info.size.height != 1 ||
+                    False(image.flags & ImageFlagBits::GpuModified)) {
+                    return;
+                }
+                if (CopyImageToArena(arena, image)) {
+                    Common::FarpointProbe::AddPixelCopy();
+                }
+            });
+            return {arena, arena->Offset(device_addr)};
+        }
+    }
     // For read-only buffers use device local stream buffer to reduce renderpass breaks.
     if (!is_written && size <= STREAM_THRESHOLD && !IsRegionGpuModified(device_addr, size)) {
         const auto [data, offset] = stream_buffer.Map(size, instance.UniformMinAlignment());
@@ -427,7 +458,11 @@ bool BufferCache::SynchronizeMemoryFromImage(const Buffer* arena, VAddr device_a
     ASSERT_MSG(device_addr == image.info.guest_address,
                "Texel buffer aliases image subresources {:x} : {:x}", device_addr,
                image.info.guest_address);
-    const u64 arena_offset = arena->Offset(device_addr);
+    return CopyImageToArena(arena, image);
+}
+
+bool BufferCache::CopyImageToArena(const Buffer* arena, Image& image) {
+    const u64 arena_offset = arena->Offset(image.info.guest_address);
     boost::container::small_vector<vk::BufferImageCopy, 8> buffer_copies;
     for (u32 mip = 0; mip < image.info.resources.levels; mip++) {
         const auto& mip_info = image.info.mips_layout[mip];

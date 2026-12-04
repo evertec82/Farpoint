@@ -107,6 +107,18 @@ struct WatchHit {
 };
 inline WatchHit g_watch_hits[64];
 inline std::atomic<u64> g_watch_total{};
+inline std::atomic<u64> g_pixel_copies{};
+inline std::atomic<u64> g_pixel_reads{};
+
+// a buffer binding that reads memory of a single-pixel render target kept on the GPU
+inline void AddPixelRead() {
+    g_pixel_reads.fetch_add(1, std::memory_order_relaxed);
+}
+
+// a single-pixel render target copied on the GPU into a buffer that reads its memory
+inline void AddPixelCopy() {
+    g_pixel_copies.fetch_add(1, std::memory_order_relaxed);
+}
 inline std::atomic<u64> g_watch_address{};
 inline std::atomic<int> g_watch_state{}; // 0 not started, 1 armed, 2 finished
 inline u64 g_host_base{};
@@ -320,6 +332,13 @@ inline void Report(State& s, Clock::time_point now) {
             LOG_INFO(Render_Vulkan, "Probe watch:   from {} on {}: {} times", Where(rip),
                      ThreadNameOf(hit.tid.load()), hit.count.load());
         }
+    }
+    if (const u64 reads = g_pixel_reads.exchange(0), copies = g_pixel_copies.exchange(0);
+        reads != 0 || copies != 0) {
+        LOG_INFO(Render_Vulkan,
+                 "Probe: {} buffer bindings read a single-pixel render target kept on the GPU; "
+                 "{} GPU copies made for them",
+                 reads, copies);
     }
     LOG_INFO(Render_Vulkan, "Probe: {} new pipelines, GPU thread spent {:.1f} ms creating or waiting for them (max {:.1f})", s.compiles,
              s.compile_ms, s.compile_max);

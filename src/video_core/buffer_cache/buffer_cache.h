@@ -31,6 +31,7 @@ class StagingBufferPool;
 namespace VideoCore {
 
 class TextureCache;
+struct Image;
 class MemoryTracker;
 class PageManager;
 
@@ -129,6 +130,8 @@ private:
                            bool is_texel_buffer);
 
     bool SynchronizeMemoryFromImage(const Buffer* arena, VAddr device_addr, u32 size);
+
+    bool CopyImageToArena(const Buffer* arena, Image& image);
 
     const Vulkan::Instance& instance;
     Vulkan::Scheduler& scheduler;
