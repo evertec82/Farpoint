@@ -132,7 +132,7 @@ inline void AddImageReadback(u64 guest_address, u32 width, u32 height, u32 bits,
     ++s.image_n;
 }
 
-// a single-pixel render target copied back without waiting for the GPU
+// a single-pixel render target copied back without waiting for the GPU, or not copied back at all
 inline void AddAsyncImageReadback(u64 guest_address, u32 bits) {
     if (!Enabled()) {
         return;
@@ -231,7 +231,7 @@ inline void Report(State& s, Clock::time_point now) {
     LOG_INFO(Render_Vulkan, "Probe: {} image readbacks of {} different images", s.image_n, s.images.size());
     if (s.async_image_n != 0) {
         LOG_INFO(Render_Vulkan,
-                 "Probe: {} single-pixel render target readbacks without a GPU wait (last "
+                 "Probe: {} single-pixel render target readbacks not waited for or skipped (last "
                  "{:#x}, {} bits)",
                  s.async_image_n, s.async_image_last, s.async_image_bits);
     }

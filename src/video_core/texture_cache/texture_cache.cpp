@@ -4,6 +4,7 @@
 #include <limits>
 #include <cstdlib>
 #include <set>
+#include <string_view>
 #include <tuple>
 #include <chrono>
 #include <filesystem>
@@ -154,15 +155,25 @@ void TextureCache::ProcessDownloadImages() {
         return value == nullptr || value[0] != '0';
     }();
     static const bool timing = std::getenv("SHADPS4_GPU_WAIT_TIMING") != nullptr;
-    // Single-pixel render targets (Farpoint reads one back every frame: a 1x1 64-bit target) are
-    // copied back without stopping to wait for the GPU. The copy lands in guest memory once the GPU
-    // reaches it, on the scheduler's priority thread, instead of the GPU thread draining the whole
-    // GPU queue for 8 bytes each frame. SHADPS4_ASYNC_PIXEL_READBACKS=0 restores the waiting copy.
-    static const bool async_pixels = [] {
-        const char* value = std::getenv("SHADPS4_ASYNC_PIXEL_READBACKS");
-        const bool on = value == nullptr || value[0] != '0';
-        LOG_INFO(Render_Vulkan, "Asynchronous single-pixel render target readbacks: {}", on);
-        return on;
+    // Single-pixel render targets (Farpoint reads one back every frame: a 1x1 64-bit target).
+    // SHADPS4_PIXEL_READBACKS chooses what happens to them:
+    //   wait  - copied back while the GPU thread waits for the GPU (the original behaviour)
+    //   async - copied back without waiting; lands on the scheduler's priority thread later
+    //           (tested 4 Dec: picture washed out and the headset stuttered, so not usable)
+    //   skip  - not copied back at all; the GPU's copy stays the only up-to-date one
+    // This test build defaults to skip.
+    enum class PixelReadback { Wait, Async, Skip };
+    static const PixelReadback pixel_mode = [] {
+        const char* value = std::getenv("SHADPS4_PIXEL_READBACKS");
+        const std::string_view mode = value != nullptr ? value : "skip";
+        const PixelReadback result = mode == "wait"    ? PixelReadback::Wait
+                                     : mode == "async" ? PixelReadback::Async
+                                                       : PixelReadback::Skip;
+        LOG_INFO(Render_Vulkan, "Single-pixel render target readbacks: {}",
+                 result == PixelReadback::Wait    ? "wait"
+                 : result == PixelReadback::Async ? "async"
+                                                  : "skip");
+        return result;
     }();
     const auto start = std::chrono::steady_clock::now();
     SmallVector<Common::UniqueFunction<void>, 8> completions;
@@ -171,11 +182,18 @@ void TextureCache::ProcessDownloadImages() {
     u64 single_pixels = 0;
     const bool grouped = batch && download_images.size() > 1;
     for (const ImageId image_id : download_images) {
-        if (async_pixels) {
+        if (pixel_mode != PixelReadback::Wait) {
             const Image& image = slot_images[image_id];
             const auto& info = image.info;
             if (image.usage.render_target && !info.props.is_block && info.size.width == 1 &&
                 info.size.height == 1 && info.size.depth == 1 && info.resources.layers == 1) {
+                if (pixel_mode == PixelReadback::Skip) {
+                    if (True(image.flags & ImageFlagBits::GpuModified)) {
+                        Common::FarpointProbe::AddAsyncImageReadback(info.guest_address,
+                                                                     info.num_bits);
+                    }
+                    continue;
+                }
                 auto complete = QueueImageDownload(image_id, true, bytes);
                 if (complete) {
                     Common::FarpointProbe::AddAsyncImageReadback(info.guest_address,
