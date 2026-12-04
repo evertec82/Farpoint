@@ -154,6 +154,16 @@ void TextureCache::ProcessDownloadImages() {
         return value == nullptr || value[0] != '0';
     }();
     static const bool timing = std::getenv("SHADPS4_GPU_WAIT_TIMING") != nullptr;
+    // Single-pixel render targets (Farpoint reads one back every frame: a 1x1 64-bit target) are
+    // copied back without stopping to wait for the GPU. The copy lands in guest memory once the GPU
+    // reaches it, on the scheduler's priority thread, instead of the GPU thread draining the whole
+    // GPU queue for 8 bytes each frame. SHADPS4_ASYNC_PIXEL_READBACKS=0 restores the waiting copy.
+    static const bool async_pixels = [] {
+        const char* value = std::getenv("SHADPS4_ASYNC_PIXEL_READBACKS");
+        const bool on = value == nullptr || value[0] != '0';
+        LOG_INFO(Render_Vulkan, "Asynchronous single-pixel render target readbacks: {}", on);
+        return on;
+    }();
     const auto start = std::chrono::steady_clock::now();
     SmallVector<Common::UniqueFunction<void>, 8> completions;
     u64 bytes = 0;
@@ -161,6 +171,20 @@ void TextureCache::ProcessDownloadImages() {
     u64 single_pixels = 0;
     const bool grouped = batch && download_images.size() > 1;
     for (const ImageId image_id : download_images) {
+        if (async_pixels) {
+            const Image& image = slot_images[image_id];
+            const auto& info = image.info;
+            if (image.usage.render_target && !info.props.is_block && info.size.width == 1 &&
+                info.size.height == 1 && info.size.depth == 1 && info.resources.layers == 1) {
+                auto complete = QueueImageDownload(image_id, true, bytes);
+                if (complete) {
+                    Common::FarpointProbe::AddAsyncImageReadback(info.guest_address,
+                                                                 info.num_bits);
+                    scheduler.DeferPriorityOperation(std::move(complete));
+                }
+                continue;
+            }
+        }
         auto complete = QueueImageDownload(image_id, grouped, bytes);
         if (!complete) {
             continue;

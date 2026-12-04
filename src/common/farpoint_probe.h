@@ -81,6 +81,9 @@ struct State {
     u64 fault_n{};
     std::map<std::tuple<u64, u32, u32, u32, bool>, u64> images;
     u64 image_n{};
+    u64 async_image_n{};
+    u64 async_image_last{};
+    u32 async_image_bits{};
     u64 compiles{};
     double compile_ms{};
     double compile_max{};
@@ -127,6 +130,18 @@ inline void AddImageReadback(u64 guest_address, u32 width, u32 height, u32 bits,
     std::scoped_lock lk{s.mutex};
     ++s.images[{guest_address, width, height, bits, storage}];
     ++s.image_n;
+}
+
+// a single-pixel render target copied back without waiting for the GPU
+inline void AddAsyncImageReadback(u64 guest_address, u32 bits) {
+    if (!Enabled()) {
+        return;
+    }
+    auto& s = Get();
+    std::scoped_lock lk{s.mutex};
+    ++s.async_image_n;
+    s.async_image_last = guest_address;
+    s.async_image_bits = bits;
 }
 
 // a guest thread read GPU-written memory and had to wait for it to be copied back
@@ -214,6 +229,12 @@ inline void Report(State& s, Clock::time_point now) {
                  site->last_address);
     }
     LOG_INFO(Render_Vulkan, "Probe: {} image readbacks of {} different images", s.image_n, s.images.size());
+    if (s.async_image_n != 0) {
+        LOG_INFO(Render_Vulkan,
+                 "Probe: {} single-pixel render target readbacks without a GPU wait (last "
+                 "{:#x}, {} bits)",
+                 s.async_image_n, s.async_image_last, s.async_image_bits);
+    }
     std::vector<std::pair<u64, std::tuple<u64, u32, u32, u32, bool>>> imgs;
     for (auto& [key, count] : s.images) {
         imgs.emplace_back(count, key);
@@ -241,6 +262,7 @@ inline void Report(State& s, Clock::time_point now) {
     s.fault_n = 0;
     s.images.clear();
     s.image_n = 0;
+    s.async_image_n = 0;
     s.compiles = 0;
     s.compile_ms = s.compile_max = 0.0;
 }
