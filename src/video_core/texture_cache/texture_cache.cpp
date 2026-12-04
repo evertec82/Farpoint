@@ -172,19 +172,26 @@ void TextureCache::ProcessDownloadImages() {
     // (tested 4 Dec, patch 14: still washed out, so it is not the end-of-pipe fence either)
     //   finish  - not copied, but the GPU thread still waits for the GPU at this point
     //   nowrite - copied and waited for, but the copy is never written to guest memory
-    // Defaults to wait.
-    enum class PixelReadback { Wait, Async, Skip, Gpu, Finish, NoWrite };
+    //           (both tested 4 Dec: washed out, so the written data matters)
+    //   repeat  - the first copies of each target are made as usual; a target that keeps
+    //             being read back (Farpoint: one, every frame) is no longer copied, unless the
+    //             emulator is seen uploading its memory for the GPU. The 4 Dec traces showed
+    //             that the data that matters belongs to 1x1 targets read back once at load
+    //             (their memory is uploaded later); the per-frame one is never uploaded.
+    // Defaults to repeat.
+    enum class PixelReadback { Wait, Async, Skip, Gpu, Finish, NoWrite, Repeat };
     static const PixelReadback pixel_mode = [] {
         const char* value = std::getenv("SHADPS4_PIXEL_READBACKS");
-        const std::string_view mode = value != nullptr ? value : "wait";
+        const std::string_view mode = value != nullptr ? value : "repeat";
         const PixelReadback result = mode == "async"     ? PixelReadback::Async
                                      : mode == "skip"    ? PixelReadback::Skip
                                      : mode == "gpu"     ? PixelReadback::Gpu
                                      : mode == "finish"  ? PixelReadback::Finish
                                      : mode == "nowrite" ? PixelReadback::NoWrite
-                                                         : PixelReadback::Wait;
-        static constexpr const char* Names[] = {"wait", "async",  "skip",
-                                                "gpu",  "finish", "nowrite"};
+                                     : mode == "wait"    ? PixelReadback::Wait
+                                                         : PixelReadback::Repeat;
+        static constexpr const char* Names[] = {"wait",   "async",   "skip",  "gpu",
+                                                "finish", "nowrite", "repeat"};
         LOG_INFO(Render_Vulkan, "Single-pixel render target readbacks: {}",
                  Names[static_cast<int>(result)]);
         return result;
@@ -212,6 +219,28 @@ void TextureCache::ProcessDownloadImages() {
             const auto& info = image.info;
             if (image.usage.render_target && !info.props.is_block && info.size.width == 1 &&
                 info.size.height == 1 && info.size.depth == 1 && info.resources.layers == 1) {
+                if (pixel_mode == PixelReadback::Repeat) {
+                    constexpr u32 CopiesKept = 8;
+                    u32& copies = pixel_copies[info.guest_address];
+                    const bool needed =
+                        Common::FarpointProbe::PixelNeeded(info.guest_address);
+                    if (copies < CopiesKept || needed) {
+                        ++copies;
+                        if (copies == CopiesKept && !needed) {
+                            LOG_INFO(Render_Vulkan,
+                                     "Single-pixel render target {:#x} is read back over and "
+                                     "over; no longer copied back unless its memory is used",
+                                     info.guest_address);
+                        }
+                        goto normal_copy; // the usual waiting copy below
+                    } else {
+                        if (True(image.flags & ImageFlagBits::GpuModified)) {
+                            Common::FarpointProbe::AddAsyncImageReadback(info.guest_address,
+                                                                         info.num_bits);
+                        }
+                        continue;
+                    }
+                }
                 if (pixel_mode == PixelReadback::Finish) {
                     pixel_finish |= True(image.flags & ImageFlagBits::GpuModified);
                     Common::FarpointProbe::AddAsyncImageReadback(info.guest_address,
@@ -259,6 +288,7 @@ void TextureCache::ProcessDownloadImages() {
                 continue;
             }
         }
+    normal_copy:
         auto complete = QueueImageDownload(image_id, grouped, bytes);
         if (!complete) {
             continue;

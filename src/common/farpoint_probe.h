@@ -129,6 +129,36 @@ inline void AddPixelAddress(u64 address) {
         }
     }
 }
+// 1x1 render targets whose memory the emulator was seen uploading for the GPU
+inline std::atomic<u64> g_pixel_needed[8]{};
+inline bool PixelNeeded(u64 address) {
+    for (const auto& slot : g_pixel_needed) {
+        const u64 value = slot.load(std::memory_order_relaxed);
+        if (value == 0) {
+            return false;
+        }
+        if (value == address) {
+            return true;
+        }
+    }
+    return false;
+}
+inline void MarkPixelNeeded(u64 address) {
+    for (auto& slot : g_pixel_needed) {
+        u64 current = slot.load();
+        if (current == address) {
+            return;
+        }
+        if (current == 0 && slot.compare_exchange_strong(current, address)) {
+            LOG_INFO(Render_Vulkan,
+                     "Single-pixel render target {:#x}: its memory is uploaded for the GPU, so "
+                     "it is always copied back from now on",
+                     address);
+            return;
+        }
+    }
+}
+
 // the 1x1 render target (8-byte pixel) that [address, address + size) covers, or 0
 inline u64 PixelIn(u64 address, u64 size) {
     for (const auto& slot : g_pixel_addrs) {
@@ -289,6 +319,7 @@ inline void AddBackingRead(int site, u64 address, u64 size, bool written, bool t
     if (pixel == 0) {
         return;
     }
+    MarkPixelNeeded(pixel);
     auto& s = Get();
     std::scoped_lock lk{s.mutex};
     ++s.backing_reads[{site, pixel, address, size, written, texel}];

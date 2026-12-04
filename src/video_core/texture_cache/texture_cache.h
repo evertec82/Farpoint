@@ -400,6 +400,7 @@ private:
     absl::flat_hash_set<ImageId> download_images;
     std::vector<GpuPixel> gpu_pixels;
     std::vector<VAddr> watched_pixels; ///< 1x1 render targets read back (pacing probe)
+    absl::flat_hash_map<VAddr, u32> pixel_copies; ///< readbacks made per 1x1 render target
     u64 total_used_memory = 0;
     u64 trigger_gc_memory = 0;
     u64 pressure_gc_memory = 0;
