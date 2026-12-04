@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <thread>
 #include <utility>
@@ -517,14 +518,23 @@ namespace Common::FarpointProbe {
 #ifdef _WIN32
 namespace {
 
+std::array<u64, 4> g_watch_vas{};
+int g_watch_count = 0;
+
 LONG CALLBACK WatchHandler(PEXCEPTION_POINTERS info) {
     if (info->ExceptionRecord->ExceptionCode != EXCEPTION_SINGLE_STEP ||
         g_watch_state.load(std::memory_order_relaxed) != 1) {
         return EXCEPTION_CONTINUE_SEARCH;
     }
     auto* context = info->ContextRecord;
-    if ((context->Dr6 & 1) == 0) {
+    const u64 slots = context->Dr6 & 0xF;
+    if (slots == 0) {
         return EXCEPTION_CONTINUE_SEARCH;
+    }
+    for (int i = 0; i < 4; ++i) {
+        if (slots & (1ull << i)) {
+            g_watch_slot_hits[i].fetch_add(1, std::memory_order_relaxed);
+        }
     }
     // A data breakpoint stops after the access: Rip is the instruction after the one that did it.
     RecordWatchHit(context->Rip, GetCurrentThreadId());
@@ -532,7 +542,7 @@ LONG CALLBACK WatchHandler(PEXCEPTION_POINTERS info) {
     return EXCEPTION_CONTINUE_EXECUTION;
 }
 
-void ApplyToAllThreads(u64 address, bool arm) {
+void ApplyToAllThreads(bool arm) {
     const DWORD self = GetCurrentThreadId();
     const DWORD process = GetCurrentProcessId();
     HANDLE snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
@@ -553,15 +563,19 @@ void ApplyToAllThreads(u64 address, bool arm) {
             CONTEXT context{};
             context.ContextFlags = CONTEXT_DEBUG_REGISTERS;
             if (GetThreadContext(thread, &context)) {
-                // slot 0, read or write (RW0 = 11), 8 bytes (LEN0 = 10)
-                constexpr DWORD64 Bits = (1ull << 0) | (3ull << 16) | (2ull << 18);
-                constexpr DWORD64 Mask = (3ull << 0) | (3ull << 16) | (3ull << 18);
-                if (arm) {
-                    context.Dr0 = address & ~7ull;
-                    context.Dr7 = (context.Dr7 & ~Mask) | Bits;
-                } else if (context.Dr0 == (address & ~7ull)) {
-                    context.Dr0 = 0;
-                    context.Dr7 &= ~Mask;
+                DWORD64* const dr[4] = {&context.Dr0, &context.Dr1, &context.Dr2, &context.Dr3};
+                for (int i = 0; i < g_watch_count; ++i) {
+                    // slot i: local enable, read or write (RW = 11), 8 bytes (LEN = 10)
+                    const DWORD64 bits = (1ull << (2 * i)) | (3ull << (16 + 4 * i)) |
+                                         (2ull << (18 + 4 * i));
+                    const DWORD64 mask = (3ull << (2 * i)) | (15ull << (16 + 4 * i));
+                    if (arm) {
+                        *dr[i] = g_watch_vas[i];
+                        context.Dr7 = (context.Dr7 & ~mask) | bits;
+                    } else if (*dr[i] == g_watch_vas[i]) {
+                        *dr[i] = 0;
+                        context.Dr7 &= ~mask;
+                    }
                 }
                 SetThreadContext(thread, &context);
             }
@@ -572,6 +586,47 @@ void ApplyToAllThreads(u64 address, bool arm) {
     CloseHandle(snapshot);
 }
 
+// Every virtual address that maps the same physical (direct) memory as address: a PS4 title can
+// map GPU memory twice, writing through one mapping and reading through another.
+void FindAliases(u64 address) {
+    g_watch_vas[0] = address & ~7ull;
+    g_watch_count = 1;
+    auto* memory = Core::Memory::Instance();
+    Libraries::Kernel::OrbisVirtualQueryInfo info{};
+    if (memory->VirtualQuery(address, 0, &info) != 0 || !info.is_direct) {
+        LOG_INFO(Render_Vulkan, "Probe watch: {:#x} is not in a direct mapping ({:#x}-{:#x})",
+                 address, info.start, info.end);
+        return;
+    }
+    const u64 phys = info.offset + (address - info.start);
+    LOG_INFO(Render_Vulkan,
+             "Probe watch: {:#x} is direct memory at physical {:#x} (mapping {:#x}-{:#x}, "
+             "type {})",
+             address, phys, info.start, info.end, info.memory_type);
+    u64 cursor = 0;
+    for (int guard = 0; guard < 100000; ++guard) {
+        Libraries::Kernel::OrbisVirtualQueryInfo next{};
+        if (memory->VirtualQuery(cursor, 1, &next) != 0 || next.end <= cursor) {
+            break;
+        }
+        cursor = next.end;
+        if (!next.is_direct || next.start == info.start) {
+            continue;
+        }
+        const u64 size = next.end - next.start;
+        if (phys >= next.offset && phys < next.offset + size) {
+            const u64 alias = (next.start + (phys - next.offset)) & ~7ull;
+            LOG_INFO(Render_Vulkan,
+                     "Probe watch: alias of {:#x} at {:#x} (mapping {:#x}-{:#x}, protection "
+                     "{:#x}, type {})",
+                     address, alias, next.start, next.end, next.protection, next.memory_type);
+            if (g_watch_count < 4) {
+                g_watch_vas[g_watch_count++] = alias;
+            }
+        }
+    }
+}
+
 } // namespace
 
 void StartReadWatch(u64 address) {
@@ -580,17 +635,33 @@ void StartReadWatch(u64 address) {
         reinterpret_cast<const u8*>(dos) + dos->e_lfanew);
     g_host_base = reinterpret_cast<u64>(dos);
     g_host_size = nt->OptionalHeader.SizeOfImage;
+    FindAliases(address);
+    for (int i = 0; i < g_watch_count; ++i) {
+        g_watch_slot_address[i].store(g_watch_vas[i]);
+    }
     AddVectoredExceptionHandler(1, WatchHandler);
-    std::thread([address] {
+    std::thread([] {
         Common::SetCurrentThreadName("FarpointProbeWatch");
         // threads keep being created, so the watch is re-applied every 2 seconds for 2 minutes
         for (int i = 0; i < 60; ++i) {
-            ApplyToAllThreads(address, true);
+            ApplyToAllThreads(true);
+            if (i == 1) {
+                // self-test: one read of each watched address from a thread armed in the last pass
+                std::thread([] {
+                    Common::SetCurrentThreadName("FarpointProbeSelfTest");
+                    std::this_thread::sleep_for(std::chrono::seconds{3});
+                    u64 sum = 0;
+                    for (int k = 0; k < g_watch_count; ++k) {
+                        sum += *reinterpret_cast<volatile const u64*>(g_watch_vas[k]);
+                    }
+                    g_watch_selftest.store(sum | 1);
+                }).detach();
+            }
             std::this_thread::sleep_for(std::chrono::seconds{2});
         }
         g_watch_state.store(2);
-        ApplyToAllThreads(address, false);
-        LOG_INFO(Render_Vulkan, "Probe watch: finished, {:#x} accessed {} times", address,
+        ApplyToAllThreads(false);
+        LOG_INFO(Render_Vulkan, "Probe watch: finished, {} accesses in total",
                  g_watch_total.load());
     }).detach();
 }

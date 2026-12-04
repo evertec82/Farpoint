@@ -110,6 +110,9 @@ struct WatchHit {
 };
 inline WatchHit g_watch_hits[64];
 inline std::atomic<u64> g_watch_total{};
+inline std::atomic<u64> g_watch_slot_address[4]{};
+inline std::atomic<u64> g_watch_slot_hits[4]{};
+inline std::atomic<u64> g_watch_selftest{};
 inline std::atomic<u64> g_pixel_reads{};
 
 // a buffer binding that reads memory of a single-pixel render target kept on the GPU
@@ -342,6 +345,15 @@ inline void Report(State& s, Clock::time_point now) {
         LOG_INFO(Render_Vulkan, "Probe watch: {:#x} accessed {} times so far ({})",
                  g_watch_address.load(), g_watch_total.load(),
                  g_watch_state.load() == 1 ? "watching" : "finished");
+        for (int i = 0; i < 4; ++i) {
+            if (const u64 va = g_watch_slot_address[i].load(); va != 0) {
+                LOG_INFO(Render_Vulkan, "Probe watch:   address {:#x}: {} accesses", va,
+                         g_watch_slot_hits[i].load());
+            }
+        }
+        LOG_INFO(Render_Vulkan, "Probe watch:   self-test read {}",
+                 g_watch_selftest.load() != 0 ? "done (its access should be listed below)"
+                                              : "not done yet");
         for (auto& hit : g_watch_hits) {
             const u64 rip = hit.rip.load();
             if (rip == 0) {
