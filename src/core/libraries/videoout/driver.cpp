@@ -409,7 +409,6 @@ bool VideoOutDriver::SubmitFlip(VideoOutPort* port, s32 index, s64 flip_arg,
         FinishFlip(port, index, flip_arg, is_eop, lock_generation);
         return true;
     }
-    Common::FarpointProbe::OnFlip();
 
     if (!is_eop) {
         // Non EOP flips can arrive from any thread so ask GPU thread to perform them
@@ -485,6 +484,9 @@ bool VideoOutDriver::SubmitHmdFrame(VideoOutPort* port, const HmdFrame& hmd_fram
         ++port->flip_status.flip_pending_num;
         port->flip_status.submit_tsc = Libraries::Kernel::sceKernelReadTsc();
     }
+
+    // Pacing probe: in VR the title's frames arrive here, not through SubmitFlip.
+    Common::FarpointProbe::OnFlip();
 
     // The eye textures live in the texture cache, so the frame is composed on the GPU thread.
     // Where the head was for it is worked out here and now: the seat the title's pose was
