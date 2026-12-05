@@ -820,7 +820,9 @@ static void PS4_SYSV_ABI IsLeftHandedExecHook(u8* context, u8* frame, void* resu
             (statement[10] == 0x28 || statement[10] == 0x27) && statement[11] == 0x4d &&
             statement[12] == 0x14 && statement[13] == 0x01 && statement[22] == 0x27 &&
             Read<u64>(statement + 2) == Read<u64>(statement + 14)) {
-            const bool keep = ModeFor(context) == Mode::Free;
+            // Also while the player holds the gun with it: the rule would otherwise let the
+            // arm go when the gun is swung across it.
+            const bool keep = ModeFor(context) != Mode::Title;
             statement[10] = keep ? 0x27 : 0x28;
             if (keep) {
                 g_arm_kept.fetch_add(1);
