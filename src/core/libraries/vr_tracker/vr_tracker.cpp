@@ -12,6 +12,8 @@
 #include <limits>
 #include <mutex>
 #include <optional>
+#include <string>
+#include <utility>
 #include <vector>
 
 #include "common/elf_info.h"
@@ -739,6 +741,162 @@ static void InstallScripts() {
     }
 }
 
+// A census, for finding out what the title's scripts ask of the character each frame: every
+// other script-callable function of the character is counted (by who has the hand) and then
+// run as it is.
+struct Native {
+    const char* name;
+    u64 object;
+    u64 exec;
+};
+constexpr Native Natives[] = {
+    {"ActivateScanner", 0x47695f0, 0x1b1ac0},
+    {"AddLaserPointer", 0x47695f8, 0x1b1b60},
+    {"AttachRightHand", 0x4769608, 0x1b1ba0},
+    {"AttachWeaponsToMotionController", 0x4769610, 0x1b1bc0},
+    {"CanPickupWeapon", 0x4769618, 0x1b1be0},
+    {"ChangeWeaponClass", 0x4769620, 0x1b1c90},
+    {"CheckWeaponSwitchPositionsCode", 0x4769628, 0x1b1d70},
+    {"DetachRightHand", 0x4769648, 0x1b1db0},
+    {"DoKnockOut", 0x4769650, 0x1b1dd0},
+    {"DoReorient", 0x4769658, 0x1b1e00},
+    {"DoRevivePostPossess", 0x4769660, 0x1b1e20},
+    {"DoRevivePrePossess", 0x4769668, 0x1b1e50},
+    {"EmptyWeaponSlot", 0x4769678, 0x1b1e80},
+    {"GetBoneOffsetFromSurface", 0x4769688, 0x1b1eb0},
+    {"GetChestToNeckTransform", 0x4769690, 0x1b20d0},
+    {"GetControllerConfiguration", 0x4769698, 0x1b2150},
+    {"GetControllerStickTurnFade", 0x47696a0, 0x1b2180},
+    {"GetControllerStickTurnRate", 0x47696a8, 0x1b21b0},
+    {"GetControllerStickTurnType", 0x47696b0, 0x1b21e0},
+    {"GetHeadTransform", 0x47696b8, 0x1b2210},
+    {"GetHeightAlpha", 0x47696c0, 0x1b2290},
+    {"GetLeftHandRelativeLocationAndRotation", 0x47696c8, 0x1b22c0},
+    {"GetLeftShoulderLocation", 0x47696d8, 0x1b24c0},
+    {"GetLeftShoulderWorldLocation", 0x47696e0, 0x1b2570},
+    {"GetLeftTriggerFingerValue", 0x47696e8, 0x1b2620},
+    {"GetLeftWristOrientation", 0x47696f0, 0x1b2650},
+    {"GetMaxHealth", 0x4769700, 0x1b2780},
+    {"GetMeshTransform", 0x4769708, 0x1b27c0},
+    {"GetMotionControllerTransform", 0x4769710, 0x1b2840},
+    {"GetNeckToHeadTransform", 0x4769718, 0x1b28c0},
+    {"GetNonSelectedWeapon", 0x4769720, 0x1b2940},
+    {"GetRightHandRelativeLocationAndRotation", 0x4769728, 0x1b2970},
+    {"GetRightHandWeaponGripRelativeLocationAndRotation", 0x4769730, 0x1b2a70},
+    {"GetRightTriggerFingerValue", 0x4769738, 0x1b2b70},
+    {"GetRightWristOrientation", 0x4769740, 0x1b2ba0},
+    {"GetRightWristTransform", 0x4769748, 0x1b2c50},
+    {"GetScale", 0x4769750, 0x1b2cd0},
+    {"GetSelectedWeapon", 0x4769758, 0x1b2d00},
+    {"GetWeaponAttachmentMotionController", 0x4769760, 0x1b2d30},
+    {"GetWeaponShoulderBreakingDistance", 0x4769768, 0x1b2d60},
+    {"GetWeaponShoulderCurrentDistance", 0x4769770, 0x1b2d90},
+    {"GetWorldTrackedHeadLocation", 0x4769778, 0x1b2dc0},
+    {"GetWorldTrackedHeadOrientation", 0x4769780, 0x1b2e00},
+    {"HasWeapon", 0x4769788, 0x1b2e60},
+    {"IsDetachedRightHand", 0x4769798, 0x1b2f40},
+    {"IsLeftHanded", 0x47697a0, 0x1b2f70},
+    {"IsRevivable", 0x47697a8, 0x1b2fa0},
+    {"IsRightHanded", 0x47697b0, 0x1b2fd0},
+    {"MulticastAddLaserPointer", 0x47697b8, 0x1b3000},
+    {"OnRep_ControllerConfiguration", 0x47697d8, 0x1b3030},
+    {"OnRep_ReviveAccumulatedTime", 0x47697e0, 0x1b3050},
+    {"OnRep_SelectedWeapon", 0x47697e8, 0x1b3070},
+    {"OnSkinReplicated", 0x4769800, 0x1b3090},
+    {"PauseCharacterControl", 0x4769808, 0x1b30b0},
+    {"ResumeCharacterControl", 0x4769818, 0x1b30d0},
+    {"SendVoiceOverRadioSwitchToClient", 0x4769820, 0x1b30f0},
+    {"SendVoiceOverRadioSwitchToServer", 0x4769828, 0x1b31a0},
+    {"ServerAddLaserPointer", 0x4769830, 0x1b3280},
+    {"ServerSetUnlimitedAmmo", 0x4769838, 0x1b32d0},
+    {"ServerSetWeapon", 0x4769840, 0x1b33b0},
+    {"SetLocomotionDisabled", 0x4769848, 0x1b34c0},
+    {"SetMeshKnockedOut", 0x4769850, 0x1b3560},
+    {"SetThreatLevel", 0x4769858, 0x1b3650},
+    {"SetWeapon0", 0x4769860, 0x1b36f0},
+    {"SetWeapon1", 0x4769868, 0x1b37a0},
+    {"SetWeaponSelection", 0x4769870, 0x1b3850},
+    {"SetWeaponSelectionServer", 0x4769878, 0x1b38f0},
+    {"ShowPlayArea", 0x4769880, 0x1b39b0},
+    {"SpawnWeapons", 0x4769888, 0x1b3a50},
+    {"StopAllFiring", 0x4769890, 0x1b3af0},
+    {"SwapWeaponsWithPickup", 0x4769898, 0x1b3b10},
+    {"SwapWeaponsWithPickupServerMsg", 0x47698a0, 0x1b3bc0},
+    {"TakeDamageReplicated", 0x47698b0, 0x1b3cd0},
+    {"ToggleFlashlight", 0x47698b8, 0x1b3e50},
+    {"UnlimitedAmmo", 0x47698c0, 0x1b3e70},
+    {"UpdateControllerTracking", 0x47698c8, 0x1b3e90},
+    {"UpdateSkin", 0x47698d0, 0x1b3eb0},
+    {"UpdateWeaponAttachment", 0x47698d8, 0x1b3f60},
+};
+constexpr size_t NativeCount = sizeof(Natives) / sizeof(Natives[0]);
+static std::array<ExecFn, NativeCount> g_census_original{};
+static std::array<std::array<std::atomic<u32>, 3>, NativeCount> g_census{};
+template <size_t N>
+static void PS4_SYSV_ABI CensusHook(u8* context, u8* frame, void* result) {
+    if (context == g_owner.load()) {
+        g_census[N][static_cast<u32>(ModeFor(context))].fetch_add(1);
+    }
+    g_census_original[N](context, frame, result);
+}
+template <size_t... I>
+static std::array<ExecFn, sizeof...(I)> MakeCensusHooks(std::index_sequence<I...>) {
+    return {&CensusHook<I>...};
+}
+static void InstallCensus() {
+    static const std::array<ExecFn, NativeCount> hooks =
+        MakeCensusHooks(std::make_index_sequence<NativeCount>{});
+    static std::array<bool, NativeCount> done{}; // game thread
+    static bool all_done = false;
+    if (all_done) {
+        return;
+    }
+    size_t remaining = 0;
+    for (size_t i = 0; i < NativeCount; ++i) {
+        if (done[i]) {
+            continue;
+        }
+        u8* const object = Read<u8*>(reinterpret_cast<const u8*>(g_base + Natives[i].object));
+        if (object == nullptr) {
+            ++remaining;
+            continue;
+        }
+        done[i] = true;
+        const u64 expected = g_base + Natives[i].exec;
+        const u64 target = reinterpret_cast<u64>(hooks[i]);
+        if (Read<u64>(object + 0xb0) != expected || (target & 1) != 0) {
+            LOG_WARNING(Lib_VrTracker, "Farpoint left hand: census cannot count {}",
+                        Natives[i].name);
+            continue;
+        }
+        g_census_original[i] = reinterpret_cast<ExecFn>(expected);
+        std::memcpy(object + 0xb0, &target, sizeof(target));
+    }
+    if (remaining == 0) {
+        all_done = true;
+        LOG_INFO(Lib_VrTracker, "Farpoint left hand: census counting {} script functions",
+                 NativeCount);
+    }
+}
+static void ReportCensus() {
+    std::string line;
+    for (size_t i = 0; i < NativeCount; ++i) {
+        const u32 title = g_census[i][0].load();
+        const u32 free_hand = g_census[i][1].load();
+        const u32 holding = g_census[i][2].load();
+        if (title + free_hand + holding == 0) {
+            continue;
+        }
+        line += ' ';
+        line += Natives[i].name;
+        line += ' ' + std::to_string(title) + '/' + std::to_string(free_hand) + '/' +
+                std::to_string(holding) + ';';
+    }
+    LOG_INFO(Lib_VrTracker,
+             "Farpoint left hand census (calls with the hand the title's/free/holding):{}",
+             line.empty() ? " none" : line);
+}
+
 /// Runs on the game thread after the left hand component has taken its pose.
 static void UpdateHand(u8* component) {
     if (component[0x68c] != 0) {
@@ -796,6 +954,7 @@ static void UpdateHand(u8* component) {
     }
     if (Config().level >= 2) {
         InstallScripts();
+        InstallCensus();
     }
     g_owner.store(owner);
     g_mode.store(mode);
@@ -853,6 +1012,17 @@ static void UpdateHand(u8* component) {
         const auto left_turn = vec(component + 0x1ec);
         const auto right_at = right ? vec(right + 0x1e0) : std::array<float, 3>{};
         const auto right_turn = right ? vec(right + 0x1ec) : std::array<float, 3>{};
+        // Where the title's own two functions put the hand's place and the gun's grip place.
+        using PlaceFn = void(PS4_SYSV_ABI*)(u8* character, float* location, float* rotation);
+        alignas(16) float hand_at[4]{}, hand_turn[4]{}, grip_at[4]{}, grip_turn[4]{};
+        reinterpret_cast<PlaceFn>(g_base + 0x16bdc0)(owner, hand_at, hand_turn);
+        reinterpret_cast<PlaceFn>(g_base + 0x16a8e0)(owner, grip_at, grip_turn);
+        LOG_INFO(Lib_VrTracker,
+                 "Farpoint left hand places: hand ({:.1f}, {:.1f}, {:.1f}) turn ({:.1f}, {:.1f}, "
+                 "{:.1f}); gun grip ({:.1f}, {:.1f}, {:.1f}) turn ({:.1f}, {:.1f}, {:.1f})",
+                 hand_at[0], hand_at[1], hand_at[2], hand_turn[0], hand_turn[1], hand_turn[2],
+                 grip_at[0], grip_at[1], grip_at[2], grip_turn[0], grip_turn[1], grip_turn[2]);
+        ReportCensus();
         const char* where = on_gun              ? "on the gun"
                             : parent == component ? "on the left controller"
                             : parent == Read<const u8*>(owner + 0x3f8) ? "on the body"
