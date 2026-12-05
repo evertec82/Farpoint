@@ -122,6 +122,20 @@ inline void AddGpuCommand(int kind) {
 }
 // headset frames the OpenXR host has finished copying (for the frame brake)
 inline std::atomic<u64> g_hmd_copies{};
+inline std::atomic<u64> g_submit_gated{};
+inline std::atomic<u64> g_submit_gated_us{};
+// set while the OpenXR host is copying a frame to the headset (frame brake level 3)
+inline std::atomic<bool> g_hmd_copy_active{};
+// SHADPS4_HMD_FRAME_BRAKE: 0 off, 1 wait for the previous frame's GPU work, 2 hold the GPU
+// thread until the headset copy is done, 3 (default) only hold back new GPU submissions while a
+// headset copy is in progress
+inline int BrakeLevel() {
+    static const int level = [] {
+        const char* value = std::getenv("SHADPS4_HMD_FRAME_BRAKE");
+        return value == nullptr ? 3 : std::clamp(std::atoi(value), 0, 3);
+    }();
+    return level;
+}
 inline std::atomic<u64> g_watch_total{};
 // addresses of 1x1 render targets that are read back (set by the texture cache)
 inline std::atomic<u64> g_pixel_addrs[8]{};
@@ -390,6 +404,11 @@ inline void Report(State& s, Clock::time_point now) {
              "Probe: GPU thread waited for image readbacks {} times, {:.1f} ms (max {:.1f}); for "
              "buffer readbacks {} times, {:.1f} ms (max {:.1f})",
              s.wait_n[0], s.wait_ms[0], s.wait_max[0], s.wait_n[1], s.wait_ms[1], s.wait_max[1]);
+    if (const u64 gated = g_submit_gated.exchange(0); gated != 0) {
+        LOG_INFO(Render_Vulkan,
+                 "Probe: {} GPU submissions held back for a headset copy, {:.1f} ms in total",
+                 gated, g_submit_gated_us.exchange(0) / 1000.0);
+    }
     if (s.wait_n[2] != 0) {
         LOG_INFO(Render_Vulkan,
                  "Probe: frame brake waited for the previous headset frame {} times, {:.1f} ms "

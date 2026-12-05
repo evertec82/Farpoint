@@ -1897,7 +1897,9 @@ struct OpenXrHost::Impl {
             if (const s32 index = taken; index >= 0) {
                 const auto started = Clock::now();
                 bool blank = false;
+                Common::FarpointProbe::g_hmd_copy_active.store(true, std::memory_order_release);
                 const bool copied = CopyFrame(static_cast<u32>(index), blank);
+                Common::FarpointProbe::g_hmd_copy_active.store(false, std::memory_order_release);
                 copy_time += std::chrono::duration<double>(Clock::now() - started).count();
                 std::scoped_lock lock{slot_mutex};
                 Slot& slot = slots[index];

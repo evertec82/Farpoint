@@ -543,18 +543,17 @@ void VideoOutDriver::SubmitHmdFrameInternal(VideoOutPort* port, const HmdFrame& 
     });
     brake_lock.unlock();
 
-    // Frame brake, level 2 (SHADPS4_HMD_FRAME_BRAKE=2, the default): the GPU thread holds
+    // Frame brake, level 2 (SHADPS4_HMD_FRAME_BRAKE=2): the GPU thread holds
     // further title work back until the headset host has copied a frame, or for one refresh at
     // most. The host's copy runs on a second queue and waits behind whatever the title has
     // already submitted; with the GPU saturated (4 Dec, open-world view: 69 frames a second
     // delivered, 20 shown, 30-48 ms per copy) it starves and the headset's own loop stalls.
     static const int brake_level = [] {
-        const char* value = std::getenv("SHADPS4_HMD_FRAME_BRAKE");
-        const int level = value == nullptr ? 2 : std::clamp(std::atoi(value), 0, 2);
+        const int level = Common::FarpointProbe::BrakeLevel();
         LOG_INFO(Lib_VideoOut, "Headset frame brake level: {}", level);
         return level;
     }();
-    if (brake_level >= 2) {
+    if (brake_level == 2) {
         const auto brake_start = Common::FarpointProbe::Clock::now();
         const u64 copies = Common::FarpointProbe::g_hmd_copies.load(std::memory_order_acquire);
         const auto deadline = brake_start + std::chrono::microseconds{13900};

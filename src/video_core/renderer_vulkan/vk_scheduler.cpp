@@ -1,11 +1,13 @@
 // SPDX-FileCopyrightText: Copyright 2025 shadPS4 Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+#include "common/farpoint_probe.h"
 #include "common/slow_operation.h"
 #include <algorithm>
 #include <map>
 #include <string_view>
 #include <chrono>
+#include <thread>
 #include <cstdlib>
 #include "common/logging/log.h"
 #include "common/assert.h"
@@ -244,6 +246,23 @@ void Scheduler::EndSession() {
 
 void Scheduler::SubmitExecution(SubmitInfo& info) {
     const Common::SlowOperation timing{"Scheduler::SubmitExecution"};
+    // Frame brake level 3: while the headset host copies a frame (on its own queue), no new
+    // title work is submitted, so the copy is not queued behind it. 5 ms at most.
+    if (Common::FarpointProbe::BrakeLevel() == 3 &&
+        Common::FarpointProbe::g_hmd_copy_active.load(std::memory_order_acquire)) {
+        const auto gate_start = std::chrono::steady_clock::now();
+        const auto deadline = gate_start + std::chrono::milliseconds{5};
+        while (Common::FarpointProbe::g_hmd_copy_active.load(std::memory_order_acquire) &&
+               std::chrono::steady_clock::now() < deadline) {
+            std::this_thread::yield();
+        }
+        Common::FarpointProbe::g_submit_gated.fetch_add(1, std::memory_order_relaxed);
+        Common::FarpointProbe::g_submit_gated_us.fetch_add(
+            std::chrono::duration_cast<std::chrono::microseconds>(
+                std::chrono::steady_clock::now() - gate_start)
+                .count(),
+            std::memory_order_relaxed);
+    }
     std::scoped_lock lk{submit_mutex};
     const u64 signal_value = work_semaphore.NextTick();
 
