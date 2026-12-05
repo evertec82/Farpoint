@@ -1,7 +1,12 @@
 // SPDX-FileCopyrightText: Copyright 2024-2026 shadPS4 Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+#include <algorithm>
+#include <chrono>
+#include <cmath>
 #include <cstdlib>
+#include <unordered_map>
+#include <vector>
 #include "common/debug.h"
 #include "common/farpoint_probe.h"
 #include "core/debug_state.h"
@@ -145,6 +150,108 @@ void Rasterizer::PrepareRenderState(const GraphicsPipeline* pipeline) {
     }
 }
 
+// Diagnostic (Farpoint: an effect drawn in one eye only). The title draws both eyes into one
+// wide target, each eye through its own viewport. Draws to wide colour targets are counted per
+// shader pair and eye; every ten seconds the pairs that drew in one eye only are listed.
+// SHADPS4_EYE_CENSUS=0 turns it off.
+static void EyeCensus(const AmdGpu::Regs& regs, const GraphicsPipeline* pipeline, u32 vertices) {
+    static const bool enabled = [] {
+        const char* value = std::getenv("SHADPS4_EYE_CENSUS");
+        return value == nullptr || value[0] != '0';
+    }();
+    if (!enabled) {
+        return;
+    }
+    struct Entry {
+        u64 vertex{};
+        u64 fragment{};
+        u64 target{};
+        u32 pitch{};
+        u32 height{};
+        u32 left{};
+        u32 right{};
+        u32 wide{};
+        u64 left_vertices{};
+        u64 right_vertices{};
+        bool blend{};
+        bool depth_test{};
+        bool depth_write{};
+    };
+    static std::unordered_map<u64, Entry> entries; // GPU thread only
+    static auto period_start = std::chrono::steady_clock::now();
+    static u32 periods = 0;
+
+    const auto& target = regs.color_buffers[0];
+    const u32 pitch = target.Address() != 0 ? target.Pitch() : 0;
+    if (pitch >= 1800) {
+        const auto stages = pipeline->GetStages();
+        const Shader::Info* vs = stages[u32(Shader::SwStage::Vertex)];
+        const Shader::Info* fs = stages[u32(Shader::SwStage::Fragment)];
+        const u64 vertex = vs ? vs->pgm_hash : 0;
+        const u64 fragment = fs ? fs->pgm_hash : 0;
+        const u64 key = vertex * 0x9E3779B97F4A7C15ull ^ (fragment + 0x7F4A7C15ull) ^
+                        (target.Address() << 1);
+        Entry& entry = entries[key];
+        if (entry.left + entry.right + entry.wide == 0) {
+            entry.vertex = vertex;
+            entry.fragment = fragment;
+            entry.target = target.Address();
+            entry.pitch = pitch;
+            entry.height = target.Height();
+            entry.blend = regs.blend_control[0].enable;
+            entry.depth_test = regs.depth_control.depth_enable;
+            entry.depth_write = regs.depth_control.depth_write_enable;
+        }
+        // The viewport: centre and half width, in pixels of the target.
+        const float centre = regs.viewports[0].xoffset;
+        const float half = std::abs(regs.viewports[0].xscale);
+        const float middle = pitch * 0.5f;
+        if (half > pitch * 0.3f) {
+            ++entry.wide;
+        } else if (centre < middle) {
+            ++entry.left;
+            entry.left_vertices += vertices;
+        } else {
+            ++entry.right;
+            entry.right_vertices += vertices;
+        }
+    }
+
+    const auto now = std::chrono::steady_clock::now();
+    if (now - period_start < std::chrono::seconds(10)) {
+        return;
+    }
+    period_start = now;
+    std::vector<const Entry*> lopsided;
+    u32 even = 0, wide_only = 0;
+    for (const auto& [key, entry] : entries) {
+        if (entry.left + entry.right == 0) {
+            ++wide_only;
+        } else if (entry.left == 0 || entry.right == 0) {
+            lopsided.push_back(&entry);
+        } else {
+            ++even;
+        }
+    }
+    std::sort(lopsided.begin(), lopsided.end(), [](const Entry* a, const Entry* b) {
+        return a->left + a->right > b->left + b->right;
+    });
+    LOG_INFO(Render_Vulkan,
+             "Eye census {}: {} shader pairs drew in both eyes, {} only across both, {} in one "
+             "eye only",
+             ++periods, even, wide_only, lopsided.size());
+    for (size_t i = 0; i < lopsided.size() && i < 24; ++i) {
+        const Entry& e = *lopsided[i];
+        LOG_INFO(Render_Vulkan,
+                 "Eye census:   vs {:#018x} fs {:#018x} target {:#x} ({}x{}): left {} draws ({} "
+                 "vertices), right {} draws ({} vertices), across both {}; blend {}, depth test "
+                 "{}, depth write {}",
+                 e.vertex, e.fragment, e.target, e.pitch, e.height, e.left, e.left_vertices,
+                 e.right, e.right_vertices, e.wide, e.blend, e.depth_test, e.depth_write);
+    }
+    entries.clear();
+}
+
 static std::pair<u32, u32> GetDrawOffsets(const AmdGpu::Regs& regs, const Shader::Info& info,
                                           const Shader::Gcn::FetchShaderData& fetch_shader) {
     u32 vertex_offset = regs.index_offset;
@@ -198,6 +305,7 @@ void Rasterizer::Draw(bool is_indexed, u32 index_offset) {
     if (!pipeline) {
         return;
     }
+    EyeCensus(regs, pipeline, regs.num_indices * regs.num_instances.NumInstances());
 
     PrepareRenderState(pipeline);
     if (!BindResources(pipeline)) {
@@ -257,6 +365,7 @@ void Rasterizer::DrawIndirect(bool is_indexed, VAddr arg_address, u32 offset, u3
     if (!pipeline) {
         return;
     }
+    EyeCensus(liverpool->regs, pipeline, 0);
 
     PrepareRenderState(pipeline);
     if (!BindResources(pipeline)) {
