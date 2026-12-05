@@ -1289,16 +1289,133 @@ static void PS4_SYSV_ABI TickHook(u8* self, float delta, s32 type, void* tick_fu
 }
 
 /// Points the three table entries at the functions above, once, if they hold what is expected.
+// Play aids, off unless asked for. Each points one of the title's virtual-table entries at a
+// function here, after checking what the entry holds; no game object is written except the
+// weapon's own heat value.
+//  - SHADPS4_FARPOINT_GOD=1: the player at this headset takes no damage (the player
+//    character's TakeDamage answers 0 for it).
+//  - SHADPS4_FARPOINT_DAMAGE=<number>: damage to enemies is multiplied (the enemy characters'
+//    TakeDamage is given the larger figure).
+//  - SHADPS4_FARPOINT_NO_OVERHEAT=1: weapons do not heat up (the heat component's tick starts
+//    from a heat of zero, and the title's own code then ends any overheat).
+namespace Cheats {
+constexpr u64 PlayerDamageSlot = 0x44c7ac0; // TrackedCharacter vtable 0x44c7590 + 0x530
+constexpr u64 PlayerDamageFn = 0x167f70;
+constexpr u64 EnemyDamageSlots[2] = {0x44b1210, 0x44c65b0}; // vtables 0x44b0ce0, 0x44c6080
+constexpr u64 EnemyDamageFn = 0xb3a90;
+constexpr u64 HeatTickSlot = 0x44ae978; // WeaponHeatUpComponent vtable 0x44ae6a0 + 0x2d8
+constexpr u64 HeatTickFn = 0xaaf90;
+
+using DamageFn = float(PS4_SYSV_ABI*)(u8* self, float damage, void* event, void* instigator,
+                                      void* causer);
+static DamageFn g_player_damage = nullptr;
+static DamageFn g_enemy_damage = nullptr;
+static TickFnT g_heat_tick = nullptr;
+static bool g_god = false;
+static bool g_no_overheat = false;
+static float g_damage_scale = 1.0f;
+static std::atomic<u64> g_blocked{};
+static std::atomic<u64> g_scaled{};
+
+static float PS4_SYSV_ABI PlayerDamageHook(u8* self, float damage, void* event, void* instigator,
+                                           void* causer) {
+    if (g_god && self != nullptr) {
+        // Only the player at this headset.
+        const auto locally_controlled = Read<CharacterFn>(Read<const u8*>(self) + 0x678);
+        if ((locally_controlled(self) & 0xff) != 0) {
+            if (g_blocked.fetch_add(1) == 0) {
+                LOG_INFO(Lib_VrTracker, "Farpoint play aids: first damage to the player set aside");
+            }
+            return 0.0f;
+        }
+    }
+    return g_player_damage(self, damage, event, instigator, causer);
+}
+static float PS4_SYSV_ABI EnemyDamageHook(u8* self, float damage, void* event, void* instigator,
+                                          void* causer) {
+    if (g_damage_scale != 1.0f) {
+        if (g_scaled.fetch_add(1) == 0) {
+            LOG_INFO(Lib_VrTracker, "Farpoint play aids: first damage to an enemy, {} made {}",
+                     damage, damage * g_damage_scale);
+        }
+        damage *= g_damage_scale;
+    }
+    return g_enemy_damage(self, damage, event, instigator, causer);
+}
+static void PS4_SYSV_ABI HeatTickHook(u8* self, float delta, s32 type, void* tick_function) {
+    if (g_no_overheat && self != nullptr) {
+        const float none = 0.0f;
+        std::memcpy(self + 0x110, &none, sizeof(none)); // CurrentHeat
+    }
+    g_heat_tick(self, delta, type, tick_function);
+}
+
+static void Install(u64 base) {
+    if (const char* value = std::getenv("SHADPS4_FARPOINT_GOD")) {
+        g_god = value[0] == '1';
+    }
+    if (const char* value = std::getenv("SHADPS4_FARPOINT_NO_OVERHEAT")) {
+        g_no_overheat = value[0] == '1';
+    }
+    if (const char* value = std::getenv("SHADPS4_FARPOINT_DAMAGE")) {
+        const float scale = static_cast<float>(std::atof(value));
+        if (scale >= 0.1f && scale <= 1000.0f) {
+            g_damage_scale = scale;
+        }
+    }
+    LOG_INFO(Lib_VrTracker,
+             "Farpoint play aids: no damage to the player {}, damage to enemies x{}, no weapon "
+             "overheating {}",
+             g_god, g_damage_scale, g_no_overheat);
+    const auto holds = [base](u64 slot, u64 function) {
+        return Read<u64>(reinterpret_cast<const u8*>(base + slot)) == base + function;
+    };
+    const auto point = [base](u64 slot, void* function) {
+        std::memcpy(reinterpret_cast<void*>(base + slot), &function, sizeof(function));
+    };
+    if (g_god) {
+        if (holds(PlayerDamageSlot, PlayerDamageFn)) {
+            g_player_damage = reinterpret_cast<DamageFn>(base + PlayerDamageFn);
+            point(PlayerDamageSlot, reinterpret_cast<void*>(&PlayerDamageHook));
+        } else {
+            LOG_WARNING(Lib_VrTracker, "Farpoint play aids: player damage entry not as expected");
+        }
+    }
+    if (g_damage_scale != 1.0f) {
+        if (holds(EnemyDamageSlots[0], EnemyDamageFn) &&
+            holds(EnemyDamageSlots[1], EnemyDamageFn)) {
+            g_enemy_damage = reinterpret_cast<DamageFn>(base + EnemyDamageFn);
+            point(EnemyDamageSlots[0], reinterpret_cast<void*>(&EnemyDamageHook));
+            point(EnemyDamageSlots[1], reinterpret_cast<void*>(&EnemyDamageHook));
+        } else {
+            LOG_WARNING(Lib_VrTracker, "Farpoint play aids: enemy damage entries not as expected");
+        }
+    }
+    if (g_no_overheat) {
+        if (holds(HeatTickSlot, HeatTickFn)) {
+            g_heat_tick = reinterpret_cast<TickFnT>(base + HeatTickFn);
+            point(HeatTickSlot, reinterpret_cast<void*>(&HeatTickHook));
+        } else {
+            LOG_WARNING(Lib_VrTracker, "Farpoint play aids: weapon heat entry not as expected");
+        }
+    }
+}
+} // namespace Cheats
+
 static void Install() {
     static std::atomic<bool> done{false};
     if (done.exchange(true)) {
         return;
     }
-    if (Common::ElfInfo::Instance().GameSerial() != "CUSA04508" || Config().level == 0) {
+    if (Common::ElfInfo::Instance().GameSerial() != "CUSA04508") {
         return;
     }
     const u64 base = MemoryPatcher::g_eboot_address;
     if (base == 0) {
+        return;
+    }
+    Cheats::Install(base);
+    if (Config().level == 0) {
         return;
     }
     const auto holds = [base](u64 slot, u64 function) {
