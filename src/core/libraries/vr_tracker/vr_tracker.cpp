@@ -751,13 +751,16 @@ static void PS4_SYSV_ABI IsDetachedExecHook(u8* context, u8* frame, void* result
 
 // The arm. The body's animation script (PlayerMaleAnimBP, read from the cooked asset) lets the
 // left arm go whenever the wrist is further from the shoulder than DetachArmLength or too far
-// round to the side of the gun, a rule made for a rigid two-handed controller. It does so only
-// while its CanLeftArmDetach is set, and it sets that each frame with
+// round to the side of the gun, a rule made for a rigid two-handed controller:
+//     if (far || to the side) LeftArmAttached = false;
+// While the hand is the player's, that one "false" in the script's code is made "true", so the
+// arm always reaches for the wrist; otherwise it is put back. The place is found from a call
+// the same script makes every frame a known distance further on,
 //     CanLeftArmDetach = !Character.IsLeftHanded()
-// followed directly by  CanRightArmDetach = Character.IsLeftHanded().
-// So that one call, recognised by the script code that follows it, is answered "left-handed"
-// while the hand is the player's: the arm then always reaches for the wrist. Every other
-// IsLeftHanded call is left alone.
+// followed directly by  CanRightArmDetach = Character.IsLeftHanded(),
+// recognised by the script code around it. (Answering that call "left-handed" instead also
+// keeps the arm, but makes the left hand the one the gun must stay with: the gun is then
+// pulled after the left hand.)
 static ExecFn g_is_left_handed_exec = nullptr;
 static std::atomic<u64> g_arm_kept{};
 static bool IsArmDetachSite(const u8* code) {
@@ -783,12 +786,32 @@ static bool IsArmDetachSite(const u8* code) {
            Read<u64>(code + 102) == answer;
 }
 static void PS4_SYSV_ABI IsLeftHandedExecHook(u8* context, u8* frame, void* result) {
-    if (ModeFor(context) == Mode::Free && result != nullptr &&
-        IsArmDetachSite(Read<const u8*>(frame + 0x20))) {
-        FinishFrame(frame);
-        *static_cast<u8*>(result) = 1;
-        g_arm_kept.fetch_add(1);
-        return;
+    // Offsets within the script's code as loaded: the end of the IsLeftHanded call, and the
+    // statement "LeftArmAttached = false" (opcode, member, 8-byte pointer, value).
+    constexpr s64 CallEnd = 10167;
+    constexpr s64 Detach = 8620;
+    u8* const code = Read<u8*>(frame + 0x20);
+    if (context == g_owner.load() && IsArmDetachSite(code)) {
+        u8* const statement = code - CallEnd + Detach;
+        // if-not-jump just before it; "pop" and "LeftArmAttached = true" just after.
+        if (statement[-14] == 0x07 && statement[0] == 0x14 && statement[1] == 0x01 &&
+            (statement[10] == 0x28 || statement[10] == 0x27) && statement[11] == 0x4d &&
+            statement[12] == 0x14 && statement[13] == 0x01 && statement[22] == 0x27 &&
+            Read<u64>(statement + 2) == Read<u64>(statement + 14)) {
+            const bool keep = ModeFor(context) == Mode::Free;
+            statement[10] = keep ? 0x27 : 0x28;
+            if (keep) {
+                g_arm_kept.fetch_add(1);
+            }
+        } else {
+            static bool told = false;
+            if (!told) {
+                told = true;
+                LOG_WARNING(Lib_VrTracker,
+                            "Farpoint left hand: the arm rule is not where it was expected in "
+                            "the animation script; left as it is");
+            }
+        }
     }
     g_is_left_handed_exec(context, frame, result);
 }
