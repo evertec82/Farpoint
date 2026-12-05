@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: Copyright 2026 shadPS4 Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+#include "common/farpoint_probe.h"
 #include "common/slow_operation.h"
 #include <algorithm>
 #include <array>
@@ -1906,6 +1907,7 @@ struct OpenXrHost::Impl {
                     shown_height = slot.height;
                     have_frame = true;
                     ++copied_frames;
+                    Common::FarpointProbe::g_hmd_copies.fetch_add(1, std::memory_order_release);
                 } else if (blank) {
                     if (have_frame) {
                         LOG_INFO(Core_Vr, "The title shows nothing: neither does the headset");

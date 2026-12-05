@@ -120,6 +120,8 @@ inline std::atomic<u64> g_gpu_commands[2]{};
 inline void AddGpuCommand(int kind) {
     g_gpu_commands[kind].fetch_add(1, std::memory_order_relaxed);
 }
+// headset frames the OpenXR host has finished copying (for the frame brake)
+inline std::atomic<u64> g_hmd_copies{};
 inline std::atomic<u64> g_watch_total{};
 // addresses of 1x1 render targets that are read back (set by the texture cache)
 inline std::atomic<u64> g_pixel_addrs[8]{};

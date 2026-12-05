@@ -833,7 +833,7 @@ HmdFrames Presenter::PrepareHmdFrame(std::span<const AmdGpu::Image, 2> eye_textu
     // flight keeps CPU and GPU overlapping. SHADPS4_HMD_FRAME_BRAKE=0 turns it off.
     static const bool frame_brake = [] {
         const char* value = std::getenv("SHADPS4_HMD_FRAME_BRAKE");
-        const bool on = value == nullptr || value[0] != '0';
+        const bool on = value != nullptr && value[0] == '1';
         LOG_INFO(Render_Vulkan, "Headset frame brake (wait for the previous frame): {}", on);
         return on;
     }();

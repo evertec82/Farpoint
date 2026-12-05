@@ -7,6 +7,7 @@
 #include <chrono>
 #include <cmath>
 #include <cstdlib>
+#include <thread>
 #include <optional>
 #include <fmt/ranges.h>
 
@@ -520,7 +521,7 @@ void VideoOutDriver::SubmitHmdFrameInternal(VideoOutPort* port, const HmdFrame& 
         return;
     }
 
-    std::scoped_lock lock{mutex};
+    std::unique_lock brake_lock{mutex};
     requests.push({
         .frame = frames.shown,
         .port = port,
@@ -540,6 +541,29 @@ void VideoOutDriver::SubmitHmdFrameInternal(VideoOutPort* port, const HmdFrame& 
         .prepared = std::chrono::steady_clock::now(),
         .export_frame = frames.exported,
     });
+    brake_lock.unlock();
+
+    // Frame brake, level 2 (SHADPS4_HMD_FRAME_BRAKE=2, the default): the GPU thread holds
+    // further title work back until the headset host has copied a frame, or for one refresh at
+    // most. The host's copy runs on a second queue and waits behind whatever the title has
+    // already submitted; with the GPU saturated (4 Dec, open-world view: 69 frames a second
+    // delivered, 20 shown, 30-48 ms per copy) it starves and the headset's own loop stalls.
+    static const int brake_level = [] {
+        const char* value = std::getenv("SHADPS4_HMD_FRAME_BRAKE");
+        const int level = value == nullptr ? 2 : std::clamp(std::atoi(value), 0, 2);
+        LOG_INFO(Lib_VideoOut, "Headset frame brake level: {}", level);
+        return level;
+    }();
+    if (brake_level >= 2) {
+        const auto brake_start = Common::FarpointProbe::Clock::now();
+        const u64 copies = Common::FarpointProbe::g_hmd_copies.load(std::memory_order_acquire);
+        const auto deadline = brake_start + std::chrono::microseconds{13900};
+        while (Common::FarpointProbe::g_hmd_copies.load(std::memory_order_acquire) == copies &&
+               Common::FarpointProbe::Clock::now() < deadline) {
+            std::this_thread::sleep_for(std::chrono::microseconds{100});
+        }
+        Common::FarpointProbe::AddWait(Common::FarpointProbe::Wait::FrameBrake, brake_start);
+    }
 }
 
 namespace {
