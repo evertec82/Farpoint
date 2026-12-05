@@ -4,6 +4,10 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
 #include <limits>
 #include <mutex>
 #include <optional>
@@ -11,6 +15,7 @@
 
 #include "common/elf_info.h"
 #include "common/logging/log.h"
+#include "common/memory_patcher.h"
 
 #include "core/libraries/error_codes.h"
 #include "core/libraries/kernel/time.h"
@@ -357,6 +362,373 @@ s32 PS4_SYSV_ABI sceVrTrackerGetPlayAreaWarningInfo(OrbisVrTrackerPlayAreaWarnin
     return ORBIS_OK;
 }
 
+// Farpoint, a left hand of its own.
+//
+// The title asks its engine for a pose per hand, but both of the engine's tracked-controller
+// sources ignore the hand and answer with the one device they follow (the Aim controller), so
+// the left hand has nowhere to be but on the gun. Three of the title's own virtual-table
+// entries are pointed at the functions below (nothing is written to any game object):
+//  - the pose query of each source: a request for the left hand runs the title's own
+//    conversion on a private copy of the source, with the left controller in the gun's place;
+//  - the tick of the title's hand component: decides whether the left hand mesh rides the left
+//    controller or holds the gun's foregrip, using the title's own attach functions.
+// Addresses are those of CUSA04508 01.xx as decompiled (image base 0) and are each checked
+// before anything is changed.
+namespace FarpointLeftHand {
+
+constexpr u64 PadPoseSlot = 0x47391d8;
+constexpr u64 PadPoseFn = 0x34431a0;
+constexpr u64 GunPoseSlot = 0x47394c8;
+constexpr u64 GunPoseFn = 0x3445790;
+constexpr u64 TickSlot = 0x44be170;
+constexpr u64 TickFn = 0x11e4d0;
+constexpr u64 ConvertFn = 0x2a14d40;
+constexpr u64 IsDetachedFn = 0x162680;
+constexpr u64 AttachLeftHandFn = 0x15b420;
+constexpr u64 AttachToComponentFn = 0x1a7cc70;
+constexpr u64 KeepRelativeRules = 0x4b2afd0;
+constexpr u64 TrackedCharacterClass = 0x47676c0;
+
+using PoseFn = u64(PS4_SYSV_ABI*)(u8* self, s32 index, u32 hand, void* orientation,
+                                  void* position);
+using TickFnT = void(PS4_SYSV_ABI*)(u8* self, float delta, s32 type, void* tick_function);
+using ConvertFnT = void(PS4_SYSV_ABI*)(u64 unused, const u8* entry, u8* out, s64 prediction,
+                                       u8 flag);
+using CharacterFn = u64(PS4_SYSV_ABI*)(u8* character);
+using AttachFn = u64(PS4_SYSV_ABI*)(u8* child, u8* parent, const u8* rules, u64 socket);
+
+static thread_local bool t_left_request = false;
+static thread_local const u8* t_entry = nullptr;
+static PoseFn g_pad_pose = nullptr;
+static PoseFn g_gun_pose = nullptr;
+static TickFnT g_tick = nullptr;
+static u64 g_base = 0;
+static std::atomic<u64> g_left_answers{};
+static std::atomic<u64> g_left_misses{};
+
+static bool ParseVec3(const char* name, Core::Vr::Vec3& out) {
+    const char* value = std::getenv(name);
+    float x = 0.0f, y = 0.0f, z = 0.0f;
+    if (!value || std::sscanf(value, "%f,%f,%f", &x, &y, &z) != 3) {
+        return false;
+    }
+    out = {x, y, z};
+    return true;
+}
+
+static Core::Vr::Quat AxisAngle(float x, float y, float z, float degrees) {
+    const float half = degrees * 0.00872664626f;
+    const float s = std::sin(half);
+    return {x * s, y * s, z * s, std::cos(half)};
+}
+
+struct Settings {
+    int level = 2;
+    Core::Vr::Vec3 hand_offset{};
+    Core::Vr::Quat hand_rotation{0.0f, 0.0f, 0.0f, 1.0f};
+    Core::Vr::Vec3 foregrip{0.0f, 0.0f, -0.25f};
+    float radius = 0.20f;
+};
+
+static const Settings& Config() {
+    static const Settings settings = [] {
+        Settings s;
+        if (const char* value = std::getenv("SHADPS4_FARPOINT_LEFT_HAND")) {
+            s.level = std::clamp(std::atoi(value), 0, 2);
+        }
+        ParseVec3("SHADPS4_FARPOINT_LEFT_OFFSET", s.hand_offset);
+        Core::Vr::Vec3 degrees{};
+        if (ParseVec3("SHADPS4_FARPOINT_LEFT_ROTATION", degrees)) {
+            // Pitch about X, then yaw about Y, then roll about Z, in the controller's own axes.
+            s.hand_rotation = Core::Vr::Normalize(Core::Vr::Multiply(
+                Core::Vr::Multiply(AxisAngle(0.0f, 1.0f, 0.0f, degrees.y),
+                                   AxisAngle(1.0f, 0.0f, 0.0f, degrees.x)),
+                AxisAngle(0.0f, 0.0f, 1.0f, degrees.z)));
+        }
+        ParseVec3("SHADPS4_FARPOINT_FOREGRIP", s.foregrip);
+        if (const char* value = std::getenv("SHADPS4_FARPOINT_GRAB_RADIUS")) {
+            const float radius = static_cast<float>(std::atof(value));
+            if (radius > 0.01f && radius < 2.0f) {
+                s.radius = radius;
+            }
+        }
+        LOG_INFO(Lib_VrTracker,
+                 "Farpoint left hand: level {}, offset ({:.3f}, {:.3f}, {:.3f}), foregrip "
+                 "({:.3f}, {:.3f}, {:.3f}), grab radius {:.3f}",
+                 s.level, s.hand_offset.x, s.hand_offset.y, s.hand_offset.z, s.foregrip.x,
+                 s.foregrip.y, s.foregrip.z, s.radius);
+        return s;
+    }();
+    return settings;
+}
+
+/// The left controller, placed as the hand mesh wants it.
+static Core::Vr::DeviceState LeftDevice() {
+    Core::Vr::DeviceState state = Core::Vr::Runtime::Instance().GetMove(0).device;
+    const auto& config = Config();
+    const Core::Vr::Vec3 shift = Core::Vr::Rotate(state.pose.orientation, config.hand_offset);
+    state.pose.position.x += shift.x;
+    state.pose.position.y += shift.y;
+    state.pose.position.z += shift.z;
+    state.pose.orientation =
+        Core::Vr::Normalize(Core::Vr::Multiply(state.pose.orientation, config.hand_rotation));
+    return state;
+}
+
+struct HandInputs {
+    bool tracked{};
+    bool grip{};
+    bool gun_tracked{};
+    float distance{};
+    Core::Vr::Vec3 local{}; ///< The left controller as seen from the gun, in the gun's axes.
+};
+
+static HandInputs ReadInputs() {
+    auto& runtime = Core::Vr::Runtime::Instance();
+    const auto left = runtime.GetMove(0);
+    const auto gun = runtime.GetTrackedPad();
+    HandInputs in;
+    in.tracked = left.connected && left.device.tracked;
+    in.grip = (left.buttons & 0x04) != 0;
+    in.gun_tracked = gun.tracked;
+    const Core::Vr::Vec3 delta{left.device.pose.position.x - gun.pose.position.x,
+                               left.device.pose.position.y - gun.pose.position.y,
+                               left.device.pose.position.z - gun.pose.position.z};
+    in.local = Core::Vr::Rotate(Core::Vr::Conjugate(gun.pose.orientation), delta);
+    const auto& grip_point = Config().foregrip;
+    in.distance = std::sqrt((in.local.x - grip_point.x) * (in.local.x - grip_point.x) +
+                            (in.local.y - grip_point.y) * (in.local.y - grip_point.y) +
+                            (in.local.z - grip_point.z) * (in.local.z - grip_point.z));
+    return in;
+}
+
+/// Stands in for the title's tracker object on the private copy: the same query, answered by
+/// the title's own conversion with the left controller behind it.
+static void PS4_SYSV_ABI FakeTrackerResult(void* self, s32 slot, u8* out, u8 fresh, u8 flag) {
+    std::memset(out, 0, 0x114);
+    if (t_entry == nullptr || g_base == 0) {
+        return;
+    }
+    t_left_request = true;
+    reinterpret_cast<ConvertFnT>(g_base + ConvertFn)(0, t_entry, out, 0, 0);
+    t_left_request = false;
+}
+static void PS4_SYSV_ABI FakeTrackerUnused() {}
+static void* const g_fake_vtable[8] = {
+    reinterpret_cast<void*>(&FakeTrackerUnused), reinterpret_cast<void*>(&FakeTrackerUnused),
+    reinterpret_cast<void*>(&FakeTrackerUnused), reinterpret_cast<void*>(&FakeTrackerResult),
+    reinterpret_cast<void*>(&FakeTrackerUnused), reinterpret_cast<void*>(&FakeTrackerUnused),
+    reinterpret_cast<void*>(&FakeTrackerUnused), reinterpret_cast<void*>(&FakeTrackerUnused)};
+static void* const* g_fake_tracker = g_fake_vtable;
+
+template <typename T>
+static T Read(const u8* address) {
+    T value;
+    std::memcpy(&value, address, sizeof(T));
+    return value;
+}
+
+static u64 LeftPose(PoseFn original, u8* self, s32 index, u32 hand, void* orientation,
+                    void* position) {
+    if ((hand & 0xff) != 0 || Config().level == 0 || index < 0 || index > 3) {
+        return original(self, index, hand, orientation, position);
+    }
+    // The source's own conditions for having a tracked device in this place.
+    const u8* place = self + 0x1610 + static_cast<s64>(index) * 0x20;
+    const s32 slot = Read<s32>(place + 0x10);
+    u8* const tracker = Read<u8*>(self + 0x1698);
+    if (Read<s32>(place + 0x8) != index || slot < 0 || slot > 7 || place[0x4] == 0 ||
+        tracker == nullptr) {
+        return original(self, index, hand, orientation, position);
+    }
+    const u8* entry = tracker + 0x30 + static_cast<s64>(slot) * 0x130;
+    if (entry[0] == 0) {
+        return original(self, index, hand, orientation, position);
+    }
+
+    // A private copy: the title's function keeps a history for smoothing and the last good
+    // position in the object, and those belong to the gun.
+    constexpr size_t ObjectSize = 0x16b0;
+    alignas(32) static thread_local u8 shadow[ObjectSize + 0x20];
+    std::memcpy(shadow, self, ObjectSize);
+    shadow[0x10] = 0;                                  // not smoothing
+    std::memset(shadow + 0x24, 0, 4);                  // smoothing length
+    std::memset(shadow + 0x2c, 0, 4);                  // smoothing run-on
+    void* fake = &g_fake_tracker;
+    std::memcpy(shadow + 0x1698, &fake, sizeof(fake)); // tracker object
+    std::memset(shadow + 0x16a0, 0, 8);                // and no reference count to touch
+    t_entry = entry;
+    const u64 result = original(shadow, index, hand, orientation, position);
+    t_entry = nullptr;
+    ((result & 0xff) != 0 ? g_left_answers : g_left_misses).fetch_add(1);
+    return result;
+}
+
+static u64 PS4_SYSV_ABI PadPoseHook(u8* self, s32 index, u32 hand, void* orientation,
+                                    void* position) {
+    return LeftPose(g_pad_pose, self, index, hand, orientation, position);
+}
+static u64 PS4_SYSV_ABI GunPoseHook(u8* self, s32 index, u32 hand, void* orientation,
+                                    void* position) {
+    return LeftPose(g_gun_pose, self, index, hand, orientation, position);
+}
+
+/// Runs on the game thread after the left hand component has taken its pose.
+static void UpdateHand(u8* component) {
+    if (component[0x68c] != 0) {
+        return; // the right hand's component
+    }
+    u8* const owner = Read<u8*>(component + 0xb0);
+    const u8* const tracked_class = Read<const u8*>(reinterpret_cast<const u8*>(g_base) +
+                                                    TrackedCharacterClass);
+    if (owner == nullptr || tracked_class == nullptr) {
+        return;
+    }
+    // The title's own test that the owner is a TrackedCharacter.
+    const u8* const owner_class = Read<const u8*>(owner + 0x10);
+    if (owner_class == nullptr) {
+        return;
+    }
+    const s32 depth = Read<s32>(tracked_class + 0x90);
+    if (depth < 0 || depth > Read<s32>(owner_class + 0x90)) {
+        return;
+    }
+    const u8* const chain = Read<const u8*>(owner_class + 0x88);
+    if (chain == nullptr || Read<const u8*>(chain + static_cast<s64>(depth) * 8) !=
+                                tracked_class + 0x88) {
+        return;
+    }
+    if (Read<u8*>(owner + 0x930) != component) {
+        return;
+    }
+    // Only the player at this headset: other players' hands come over the network.
+    const u8* const owner_vtable = Read<const u8*>(owner);
+    const auto locally_controlled = Read<CharacterFn>(owner_vtable + 0x678);
+    if ((locally_controlled(owner) & 0xff) == 0) {
+        return;
+    }
+    u8* const hand = Read<u8*>(owner + 0x810);
+    if (hand == nullptr) {
+        return;
+    }
+
+    const HandInputs in = ReadInputs();
+    const bool following = component[0x68f] != 0 && in.tracked;
+    static bool holding = false; // game thread only
+    bool want_gun;
+    if (!following) {
+        want_gun = true; // a controller put down leaves the hand on the gun
+    } else if (!in.grip) {
+        holding = false;
+        want_gun = false;
+    } else {
+        if (in.gun_tracked && in.distance < Config().radius) {
+            holding = true;
+        }
+        want_gun = holding;
+    }
+
+    const bool on_gun =
+        (reinterpret_cast<CharacterFn>(g_base + IsDetachedFn)(owner) & 0xff) == 0;
+    const u8* const parent = Read<const u8*>(hand + 0xf0);
+    static u32 changes = 0;
+    if (Config().level >= 2) {
+        if (on_gun && !want_gun) {
+            // As the title's own DetachLeftHand does, with the left controller's component for
+            // a parent. The hand sits at its parent's origin, as it does on the gun.
+            reinterpret_cast<AttachFn>(g_base + AttachToComponentFn)(
+                hand, component, reinterpret_cast<const u8*>(g_base + KeepRelativeRules), 0);
+            if (changes++ < 40) {
+                LOG_INFO(Lib_VrTracker, "Farpoint left hand: let go of the gun");
+            }
+        } else if (!on_gun && parent == component && want_gun) {
+            reinterpret_cast<CharacterFn>(g_base + AttachLeftHandFn)(owner);
+            if (changes++ < 40) {
+                LOG_INFO(Lib_VrTracker,
+                         "Farpoint left hand: took hold of the gun ({}), {:.3f} m from the "
+                         "foregrip point",
+                         following ? "grip pressed" : "controller not followed", in.distance);
+            }
+        }
+    }
+
+    static u32 ticks = 0;
+    static bool grip_before = false;
+    const bool pressed = in.grip && !grip_before;
+    grip_before = in.grip;
+    if (pressed || ticks++ % 720 == 0) {
+        const u8* const right = Read<const u8*>(owner + 0x938);
+        const auto vec = [](const u8* at) {
+            return std::array<float, 3>{Read<float>(at), Read<float>(at + 4), Read<float>(at + 8)};
+        };
+        const auto left_at = vec(component + 0x1e0);
+        const auto left_turn = vec(component + 0x1ec);
+        const auto right_at = right ? vec(right + 0x1e0) : std::array<float, 3>{};
+        const auto right_turn = right ? vec(right + 0x1ec) : std::array<float, 3>{};
+        const char* where = on_gun              ? "on the gun"
+                            : parent == component ? "on the left controller"
+                            : parent == Read<const u8*>(owner + 0x3f8) ? "on the body"
+                                                                       : "elsewhere";
+        LOG_INFO(Lib_VrTracker,
+                 "Farpoint left hand{}: mesh {}, controller mode {}, followed {}, grip {}, "
+                 "left controller from the gun ({:.3f}, {:.3f}, {:.3f}) m, {:.3f} m from the "
+                 "foregrip point; game left ({:.1f}, {:.1f}, {:.1f}) turn ({:.1f}, {:.1f}, "
+                 "{:.1f}), game right ({:.1f}, {:.1f}, {:.1f}) turn ({:.1f}, {:.1f}, {:.1f}); "
+                 "left poses answered {}, missed {}",
+                 pressed ? " (grip pressed)" : "", where, static_cast<u32>(owner[0xa70]), following, in.grip,
+                 in.local.x, in.local.y, in.local.z, in.distance, left_at[0], left_at[1],
+                 left_at[2], left_turn[0], left_turn[1], left_turn[2], right_at[0], right_at[1],
+                 right_at[2], right_turn[0], right_turn[1], right_turn[2], g_left_answers.load(),
+                 g_left_misses.load());
+    }
+}
+
+static void PS4_SYSV_ABI TickHook(u8* self, float delta, s32 type, void* tick_function) {
+    g_tick(self, delta, type, tick_function);
+    UpdateHand(self);
+}
+
+/// Points the three table entries at the functions above, once, if they hold what is expected.
+static void Install() {
+    static std::atomic<bool> done{false};
+    if (done.exchange(true)) {
+        return;
+    }
+    if (Common::ElfInfo::Instance().GameSerial() != "CUSA04508" || Config().level == 0) {
+        return;
+    }
+    const u64 base = MemoryPatcher::g_eboot_address;
+    if (base == 0) {
+        return;
+    }
+    const auto holds = [base](u64 slot, u64 function) {
+        return Read<u64>(reinterpret_cast<const u8*>(base + slot)) == base + function;
+    };
+    if (!holds(PadPoseSlot, PadPoseFn) || !holds(GunPoseSlot, GunPoseFn) ||
+        !holds(TickSlot, TickFn)) {
+        LOG_WARNING(Lib_VrTracker,
+                    "Farpoint left hand: this is not the build of the game it was made for "
+                    "(table entries {:#x}, {:#x}, {:#x} at base {:#x}); left as it is",
+                    Read<u64>(reinterpret_cast<const u8*>(base + PadPoseSlot)),
+                    Read<u64>(reinterpret_cast<const u8*>(base + GunPoseSlot)),
+                    Read<u64>(reinterpret_cast<const u8*>(base + TickSlot)), base);
+        return;
+    }
+    g_base = base;
+    g_pad_pose = reinterpret_cast<PoseFn>(base + PadPoseFn);
+    g_gun_pose = reinterpret_cast<PoseFn>(base + GunPoseFn);
+    g_tick = reinterpret_cast<TickFnT>(base + TickFn);
+    const auto point = [base](u64 slot, void* function) {
+        std::memcpy(reinterpret_cast<void*>(base + slot), &function, sizeof(function));
+    };
+    point(PadPoseSlot, reinterpret_cast<void*>(&PadPoseHook));
+    point(GunPoseSlot, reinterpret_cast<void*>(&GunPoseHook));
+    point(TickSlot, reinterpret_cast<void*>(&TickHook));
+    LOG_INFO(Lib_VrTracker, "Farpoint left hand: installed at base {:#x}", base);
+}
+
+} // namespace FarpointLeftHand
+
 s32 PS4_SYSV_ABI sceVrTrackerGetResult(const OrbisVrTrackerGetResultParam* param,
                                        OrbisVrTrackerResultData* result) {
     LOG_TRACE(Lib_VrTracker, "called");
@@ -374,6 +746,8 @@ s32 PS4_SYSV_ABI sceVrTrackerGetResult(const OrbisVrTrackerGetResultParam* param
         return ORBIS_VR_TRACKER_ERROR_ARGUMENT_INVALID;
     }
 
+    FarpointLeftHand::Install();
+    const bool left_request = FarpointLeftHand::t_left_request;
     const s32 handle = param->handle;
     const bool is_hmd = handle == g_hmd_handle;
     const bool is_gun = handle == g_gun_handle;
@@ -401,11 +775,13 @@ s32 PS4_SYSV_ABI sceVrTrackerGetResult(const OrbisVrTrackerGetResultParam* param
     const auto move_sample = is_move ? runtime.GetMove(move_hand) : Core::Vr::MoveState{};
     if (is_move)
         result->connected = move_sample.connected;
-    const Core::Vr::DeviceState state = is_move  ? move_sample.device
-                                        : is_hmd ? runtime.GetHead()
-                                        : is_gun ? runtime.GetTrackedPad()
-                                                 : runtime.GetPad();
-    if ((is_gun || is_move) && !state.tracked) {
+    // (Farpoint's left hand asks through the device its engine follows: see FarpointLeftHand.)
+    const Core::Vr::DeviceState state = left_request ? FarpointLeftHand::LeftDevice()
+                                        : is_move    ? move_sample.device
+                                        : is_hmd     ? runtime.GetHead()
+                                        : is_gun     ? runtime.GetTrackedPad()
+                                                     : runtime.GetPad();
+    if ((is_gun || is_move || left_request) && !state.tracked) {
         result->status = OrbisVrTrackerStatus::ORBIS_VR_TRACKER_STATUS_NOT_TRACKING;
         return ORBIS_OK;
     }
