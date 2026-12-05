@@ -150,10 +150,12 @@ void Rasterizer::PrepareRenderState(const GraphicsPipeline* pipeline) {
     }
 }
 
-// Diagnostic (Farpoint: an effect drawn in one eye only). The title draws both eyes into one
-// wide target, each eye through its own viewport. Draws to wide colour targets are counted per
-// shader pair and eye; every ten seconds the pairs that drew in one eye only are listed.
-// SHADPS4_EYE_CENSUS=0 turns it off.
+// Diagnostic (Farpoint: an effect seen in one eye only). The title draws both eyes into one
+// wide target, each eye through its own viewport. Draws with a pixel shader to wide colour
+// targets are counted per shader pair and eye, with the scissor each eye's draws were given.
+// Every ten seconds the pairs whose two eyes differ are listed (draw or vertex counts, or draws
+// whose scissor leaves nothing), then the blended pairs (lights, particles) with their last
+// viewport and scissor per eye. SHADPS4_EYE_CENSUS=0 turns it off.
 static void EyeCensus(const AmdGpu::Regs& regs, const GraphicsPipeline* pipeline, u32 vertices) {
     static const bool enabled = [] {
         const char* value = std::getenv("SHADPS4_EYE_CENSUS");
@@ -162,20 +164,31 @@ static void EyeCensus(const AmdGpu::Regs& regs, const GraphicsPipeline* pipeline
     if (!enabled) {
         return;
     }
+    struct Eye {
+        u32 draws{};
+        u64 vertices{};
+        u32 empty{};      ///< draws whose scissor has no area
+        s32 view[2]{};    ///< viewport left edge and width
+        s32 scissor[4]{}; ///< generic scissor, as the title set it
+        s32 window[4]{};  ///< window scissor
+        s32 offset[2]{};  ///< window offset
+    };
     struct Entry {
         u64 vertex{};
         u64 fragment{};
         u64 target{};
         u32 pitch{};
         u32 height{};
-        u32 left{};
-        u32 right{};
+        Eye eye[2];
         u32 wide{};
-        u64 left_vertices{};
-        u64 right_vertices{};
         bool blend{};
+        u32 blend_factors{};
         bool depth_test{};
         bool depth_write{};
+        bool depth_bounds{};
+        bool stencil{};
+        bool offset_enabled{};
+        bool viewport_scissor{};
     };
     static std::unordered_map<u64, Entry> entries; // GPU thread only
     static auto period_start = std::chrono::steady_clock::now();
@@ -183,37 +196,68 @@ static void EyeCensus(const AmdGpu::Regs& regs, const GraphicsPipeline* pipeline
 
     const auto& target = regs.color_buffers[0];
     const u32 pitch = target.Address() != 0 ? target.Pitch() : 0;
-    if (pitch >= 1800) {
-        const auto stages = pipeline->GetStages();
-        const Shader::Info* vs = stages[u32(Shader::SwStage::Vertex)];
-        const Shader::Info* fs = stages[u32(Shader::SwStage::Fragment)];
+    const auto stages = pipeline->GetStages();
+    const Shader::Info* vs = stages[u32(Shader::SwStage::Vertex)];
+    const Shader::Info* fs = stages[u32(Shader::SwStage::Fragment)];
+    if (pitch >= 1800 && fs != nullptr) {
         const u64 vertex = vs ? vs->pgm_hash : 0;
-        const u64 fragment = fs ? fs->pgm_hash : 0;
+        const u64 fragment = fs->pgm_hash;
         const u64 key = vertex * 0x9E3779B97F4A7C15ull ^ (fragment + 0x7F4A7C15ull) ^
-                        (target.Address() << 1);
+                        (target.Address() << 1) ^ (regs.blend_control[0].enable ? 1 : 0);
         Entry& entry = entries[key];
-        if (entry.left + entry.right + entry.wide == 0) {
+        if (entry.eye[0].draws + entry.eye[1].draws + entry.wide == 0) {
             entry.vertex = vertex;
             entry.fragment = fragment;
             entry.target = target.Address();
             entry.pitch = pitch;
             entry.height = target.Height();
             entry.blend = regs.blend_control[0].enable;
+            entry.blend_factors = u32(regs.blend_control[0].color_src_factor) << 8 |
+                                  u32(regs.blend_control[0].color_dst_factor);
             entry.depth_test = regs.depth_control.depth_enable;
             entry.depth_write = regs.depth_control.depth_write_enable;
+            entry.depth_bounds = regs.depth_control.depth_bounds_enable;
+            entry.stencil = regs.depth_control.stencil_enable;
+            entry.offset_enabled = !regs.window_scissor.window_offset_disable;
+            entry.viewport_scissor = regs.mode_control.vport_scissor_enable;
         }
         // The viewport: centre and half width, in pixels of the target.
         const float centre = regs.viewports[0].xoffset;
         const float half = std::abs(regs.viewports[0].xscale);
-        const float middle = pitch * 0.5f;
         if (half > pitch * 0.3f) {
             ++entry.wide;
-        } else if (centre < middle) {
-            ++entry.left;
-            entry.left_vertices += vertices;
         } else {
-            ++entry.right;
-            entry.right_vertices += vertices;
+            Eye& eye = entry.eye[centre < pitch * 0.5f ? 0 : 1];
+            ++eye.draws;
+            eye.vertices += vertices;
+            eye.view[0] = static_cast<s32>(centre - half);
+            eye.view[1] = static_cast<s32>(half * 2.0f);
+            const auto& generic = regs.generic_scissor;
+            const auto& window = regs.window_scissor;
+            eye.scissor[0] = s16(generic.top_left_x);
+            eye.scissor[1] = s16(generic.top_left_y);
+            eye.scissor[2] = generic.bottom_right_x;
+            eye.scissor[3] = generic.bottom_right_y;
+            eye.window[0] = s16(window.top_left_x);
+            eye.window[1] = s16(window.top_left_y);
+            eye.window[2] = window.bottom_right_x;
+            eye.window[3] = window.bottom_right_y;
+            eye.offset[0] = regs.window_offset.window_x_offset;
+            eye.offset[1] = regs.window_offset.window_y_offset;
+            // The rectangle as the rasteriser combines it.
+            const s32 dx = entry.offset_enabled ? eye.offset[0] : 0;
+            const s32 dy = entry.offset_enabled ? eye.offset[1] : 0;
+            const s32 x0 = std::max({s32(regs.screen_scissor.top_left_x), eye.window[0] + dx,
+                                     eye.scissor[0] + dx, 0});
+            const s32 y0 = std::max({s32(regs.screen_scissor.top_left_y), eye.window[1] + dy,
+                                     eye.scissor[1] + dy, 0});
+            const s32 x1 = std::min({s32(regs.screen_scissor.bottom_right_x), eye.window[2] + dx,
+                                     eye.scissor[2] + dx});
+            const s32 y1 = std::min({s32(regs.screen_scissor.bottom_right_y), eye.window[3] + dy,
+                                     eye.scissor[3] + dy});
+            if (x1 <= x0 || y1 <= y0) {
+                ++eye.empty;
+            }
         }
     }
 
@@ -222,32 +266,56 @@ static void EyeCensus(const AmdGpu::Regs& regs, const GraphicsPipeline* pipeline
         return;
     }
     period_start = now;
-    std::vector<const Entry*> lopsided;
-    u32 even = 0, wide_only = 0;
+    std::vector<const Entry*> uneven, blended;
+    u32 even = 0;
     for (const auto& [key, entry] : entries) {
-        if (entry.left + entry.right == 0) {
-            ++wide_only;
-        } else if (entry.left == 0 || entry.right == 0) {
-            lopsided.push_back(&entry);
+        const Eye& l = entry.eye[0];
+        const Eye& r = entry.eye[1];
+        if (l.draws + r.draws == 0) {
+            continue;
+        }
+        if (l.draws != r.draws || l.vertices != r.vertices || l.empty != r.empty) {
+            uneven.push_back(&entry);
         } else {
             ++even;
+            if (entry.blend) {
+                blended.push_back(&entry);
+            }
         }
     }
-    std::sort(lopsided.begin(), lopsided.end(), [](const Entry* a, const Entry* b) {
-        return a->left + a->right > b->left + b->right;
-    });
+    const auto by_draws = [](const Entry* a, const Entry* b) {
+        return a->eye[0].draws + a->eye[1].draws > b->eye[0].draws + b->eye[1].draws;
+    };
+    std::sort(uneven.begin(), uneven.end(), by_draws);
+    std::sort(blended.begin(), blended.end(), by_draws);
     LOG_INFO(Render_Vulkan,
-             "Eye census {}: {} shader pairs drew in both eyes, {} only across both, {} in one "
-             "eye only",
-             ++periods, even, wide_only, lopsided.size());
-    for (size_t i = 0; i < lopsided.size() && i < 24; ++i) {
-        const Entry& e = *lopsided[i];
+             "Eye census {}: {} shader pairs the same in both eyes ({} of them blended), {} "
+             "that differ",
+             ++periods, even, blended.size(), uneven.size());
+    const auto print = [](const char* kind, const Entry& e) {
+        const Eye& l = e.eye[0];
+        const Eye& r = e.eye[1];
         LOG_INFO(Render_Vulkan,
-                 "Eye census:   vs {:#018x} fs {:#018x} target {:#x} ({}x{}): left {} draws ({} "
-                 "vertices), right {} draws ({} vertices), across both {}; blend {}, depth test "
-                 "{}, depth write {}",
-                 e.vertex, e.fragment, e.target, e.pitch, e.height, e.left, e.left_vertices,
-                 e.right, e.right_vertices, e.wide, e.blend, e.depth_test, e.depth_write);
+                 "Eye census {}: vs {:#018x} fs {:#018x} target {:#x} ({}x{}); left {} draws {} "
+                 "vertices {} empty, right {} draws {} vertices {} empty, across both {}; blend "
+                 "{} ({:#x}), depth test {} write {} bounds {}, stencil {}, offset on {}, "
+                 "viewport scissor {}; left view {}+{} scissor {},{}-{},{} window {},{}-{},{} "
+                 "offset {},{}; right view {}+{} scissor {},{}-{},{} window {},{}-{},{} offset "
+                 "{},{}",
+                 kind, e.vertex, e.fragment, e.target, e.pitch, e.height, l.draws, l.vertices,
+                 l.empty, r.draws, r.vertices, r.empty, e.wide, e.blend, e.blend_factors,
+                 e.depth_test, e.depth_write, e.depth_bounds, e.stencil, e.offset_enabled,
+                 e.viewport_scissor, l.view[0], l.view[1], l.scissor[0], l.scissor[1],
+                 l.scissor[2], l.scissor[3], l.window[0], l.window[1], l.window[2], l.window[3],
+                 l.offset[0], l.offset[1], r.view[0], r.view[1], r.scissor[0], r.scissor[1],
+                 r.scissor[2], r.scissor[3], r.window[0], r.window[1], r.window[2], r.window[3],
+                 r.offset[0], r.offset[1]);
+    };
+    for (size_t i = 0; i < uneven.size() && i < 30; ++i) {
+        print("differs", *uneven[i]);
+    }
+    for (size_t i = 0; i < blended.size() && i < 30; ++i) {
+        print("blended", *blended[i]);
     }
     entries.clear();
 }
