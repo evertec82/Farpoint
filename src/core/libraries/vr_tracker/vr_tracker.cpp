@@ -404,6 +404,8 @@ constexpr u64 WristScript = 0x47696f8;  // GetLeftWristTransform
 constexpr u64 WristExec = 0x1b2700;
 constexpr u64 IsDetachedScript = 0x4769790; // IsDetachedLeftHand
 constexpr u64 IsDetachedExec = 0x1b2f10;
+constexpr u64 IsLeftHandedScript = 0x47697a0; // IsLeftHanded
+constexpr u64 IsLeftHandedExec = 0x1b2f70;
 
 using PoseFn = u64(PS4_SYSV_ABI*)(u8* self, s32 index, u32 hand, void* orientation,
                                   void* position);
@@ -466,6 +468,7 @@ struct Settings {
     Core::Vr::Vec3 hand_degrees{-45.0f, 0.0f, 0.0f};
     Core::Vr::Quat hand_rotation{0.0f, 0.0f, 0.0f, 1.0f};
     // Where the left controller was at seven grip presses on the foregrip, in the gun's axes.
+    bool open_hand = true;
     Core::Vr::Vec3 foregrip{-0.073f, -0.163f, 0.131f};
     float radius = 0.13f;
 };
@@ -484,6 +487,9 @@ static const Settings& Config() {
             Core::Vr::Multiply(AxisAngle(0.0f, 1.0f, 0.0f, s.hand_degrees.y),
                                AxisAngle(1.0f, 0.0f, 0.0f, s.hand_degrees.x)),
             AxisAngle(0.0f, 0.0f, 1.0f, s.hand_degrees.z)));
+        if (const char* value = std::getenv("SHADPS4_FARPOINT_LEFT_HAND_POSE")) {
+            s.open_hand = std::strcmp(value, "grip") != 0;
+        }
         ParseVec3("SHADPS4_FARPOINT_FOREGRIP", s.foregrip);
         if (const char* value = std::getenv("SHADPS4_FARPOINT_GRAB_RADIUS")) {
             const float radius = static_cast<float>(std::atof(value));
@@ -731,15 +737,60 @@ static void PS4_SYSV_ABI WristExecHook(u8* context, u8* frame, void* result) {
     }
 }
 static void PS4_SYSV_ABI IsDetachedExecHook(u8* context, u8* frame, void* result) {
-    if (ModeFor(context) != Mode::Free || result == nullptr) {
+    // Only the hand's own animation asks this: detached is its relaxed pose, attached its
+    // gripping one. Off the gun the true answer (detached) is given unless the gripping pose was
+    // asked for (SHADPS4_FARPOINT_LEFT_HAND_POSE=grip).
+    if (Config().open_hand || ModeFor(context) != Mode::Free || result == nullptr) {
         g_is_detached_exec(context, frame, result);
         return;
     }
-    // To the scripts the hand counts as on the gun, so the arm keeps reaching for it; where it
-    // reaches is answered above with where the hand is.
     FinishFrame(frame);
     *static_cast<u8*>(result) = 0;
     g_script_calls[4].fetch_add(1);
+}
+
+// The arm. The body's animation script (PlayerMaleAnimBP, read from the cooked asset) lets the
+// left arm go whenever the wrist is further from the shoulder than DetachArmLength or too far
+// round to the side of the gun, a rule made for a rigid two-handed controller. It does so only
+// while its CanLeftArmDetach is set, and it sets that each frame with
+//     CanLeftArmDetach = !Character.IsLeftHanded()
+// followed directly by  CanRightArmDetach = Character.IsLeftHanded().
+// So that one call, recognised by the script code that follows it, is answered "left-handed"
+// while the hand is the player's: the arm then always reaches for the wrist. Every other
+// IsLeftHanded call is left alone.
+static ExecFn g_is_left_handed_exec = nullptr;
+static std::atomic<u64> g_arm_kept{};
+static bool IsArmDetachSite(const u8* code) {
+    // In memory: opcodes with 8-byte object pointers and 4-byte skip sizes between them.
+    if (code == nullptr || code[0] != 0x16 || code[1] != 0x14 || code[2] != 0x00 ||
+        code[11] != 0x68 || code[20] != 0x00 || code[29] != 0x16) {
+        return false; // not: local = CallMath(function, local)
+    }
+    if (code[30] != 0x14 || code[31] != 0x01 || code[40] != 0x00) {
+        return false; // not: member = local
+    }
+    if (code[49] != 0x14 || code[50] != 0x00 || code[59] != 0x19 || code[60] != 0x00 ||
+        code[81] != 0x1c || code[90] != 0x16 || Read<u32>(code + 69) != 10) {
+        return false; // not: local = object.Function()
+    }
+    if (code[91] != 0x14 || code[92] != 0x01 || code[101] != 0x00) {
+        return false; // not: member = local
+    }
+    const u64 negated = Read<u64>(code + 3);
+    const u64 answer = Read<u64>(code + 21);
+    return negated != answer && Read<u64>(code + 41) == negated &&
+           Read<u64>(code + 51) == answer && Read<u64>(code + 73) == answer &&
+           Read<u64>(code + 102) == answer;
+}
+static void PS4_SYSV_ABI IsLeftHandedExecHook(u8* context, u8* frame, void* result) {
+    if (ModeFor(context) == Mode::Free && result != nullptr &&
+        IsArmDetachSite(Read<const u8*>(frame + 0x20))) {
+        FinishFrame(frame);
+        *static_cast<u8*>(result) = 1;
+        g_arm_kept.fetch_add(1);
+        return;
+    }
+    g_is_left_handed_exec(context, frame, result);
 }
 
 /// Points one script function object at a function above. Its native entry is stored somewhere
@@ -776,6 +827,11 @@ static bool PointScript(u64 object_global, u64 exec, ExecFn hook, ExecFn& origin
 static void InstallScripts() {
     static bool attach = false, detach = false, grip = false, wrist = false; // game thread
     static bool is_detached = false;
+    static bool is_left_handed = false;
+    if (!is_left_handed) {
+        is_left_handed = PointScript(IsLeftHandedScript, IsLeftHandedExec, &IsLeftHandedExecHook,
+                                     g_is_left_handed_exec, "IsLeftHanded");
+    }
     if (!is_detached) {
         is_detached = PointScript(IsDetachedScript, IsDetachedExec, &IsDetachedExecHook,
                                   g_is_detached_exec, "IsDetachedLeftHand");
@@ -852,7 +908,6 @@ constexpr Native Natives[] = {
     {"GetWorldTrackedHeadOrientation", 0x4769780, 0x1b2e00},
     {"HasWeapon", 0x4769788, 0x1b2e60},
     {"IsDetachedRightHand", 0x4769798, 0x1b2f40},
-    {"IsLeftHanded", 0x47697a0, 0x1b2f70},
     {"IsRevivable", 0x47697a8, 0x1b2fa0},
     {"IsRightHanded", 0x47697b0, 0x1b2fd0},
     {"MulticastAddLaserPointer", 0x47697b8, 0x1b3000},
@@ -1086,7 +1141,7 @@ static void UpdateHand(u8* component) {
                                                                        : "elsewhere";
         LOG_INFO(Lib_VrTracker,
                  "Farpoint left hand{}: mesh {}, mode {}, script calls answered here: attach {}, "
-                 "detach {}, grip place {}, wrist {}, is-detached {}; controller mode {}, "
+                 "detach {}, grip place {}, wrist {}, is-detached {}, arm kept {}; controller mode {}, "
                  "followed {}, grip {}, "
                  "left controller from the gun ({:.3f}, {:.3f}, {:.3f}) m, {:.3f} m from the "
                  "foregrip point; game left ({:.1f}, {:.1f}, {:.1f}) turn ({:.1f}, {:.1f}, "
@@ -1095,7 +1150,7 @@ static void UpdateHand(u8* component) {
                  pressed ? " (grip pressed)" : "", where,
                  mode == Mode::Free ? "free" : mode == Mode::Holding ? "holding" : "title",
                  g_script_calls[0].load(), g_script_calls[1].load(), g_script_calls[2].load(),
-                 g_script_calls[3].load(), g_script_calls[4].load(),
+                 g_script_calls[3].load(), g_script_calls[4].load(), g_arm_kept.load(),
                  static_cast<u32>(owner[0xa70]), following, in.grip,
                  in.local.x, in.local.y, in.local.z, in.distance, left_at[0], left_at[1],
                  left_at[2], left_turn[0], left_turn[1], left_turn[2], right_at[0], right_at[1],
