@@ -404,6 +404,8 @@ constexpr u64 WristScript = 0x47696f8;  // GetLeftWristTransform
 constexpr u64 WristExec = 0x1b2700;
 constexpr u64 IsDetachedScript = 0x4769790; // IsDetachedLeftHand
 constexpr u64 IsDetachedExec = 0x1b2f10;
+constexpr u64 WeaponUpdateScript = 0x47698d8; // UpdateWeaponAttachment
+constexpr u64 WeaponUpdateExec = 0x1b3f60;
 constexpr u64 IsLeftHandedScript = 0x47697a0; // IsLeftHanded
 constexpr u64 IsLeftHandedExec = 0x1b2f70;
 
@@ -443,6 +445,9 @@ static PoseFn g_pad_pose = nullptr;
 static PoseFn g_gun_pose = nullptr;
 static TickFnT g_tick = nullptr;
 static u64 g_base = 0;
+// How far the left controller's place is pulled in, in its parent's axes (centimetres), so the
+// hand stays on the end of the arm when the player reaches further than the arm is long.
+static std::array<std::atomic<float>, 3> g_reach_shift{};
 static std::atomic<u64> g_left_answers{};
 static std::atomic<u64> g_left_misses{};
 
@@ -469,6 +474,8 @@ struct Settings {
     Core::Vr::Quat hand_rotation{0.0f, 0.0f, 0.0f, 1.0f};
     // Where the left controller was at seven grip presses on the foregrip, in the gun's axes.
     bool open_hand = true;
+    float reach = 0.98f;        ///< Share of the arm's length the hand may be from the shoulder.
+    bool controller_outline = false;
     Core::Vr::Vec3 foregrip{-0.073f, -0.163f, 0.131f};
     float radius = 0.13f;
 };
@@ -489,6 +496,13 @@ static const Settings& Config() {
             AxisAngle(0.0f, 0.0f, 1.0f, s.hand_degrees.z)));
         if (const char* value = std::getenv("SHADPS4_FARPOINT_LEFT_HAND_POSE")) {
             s.open_hand = std::strcmp(value, "grip") != 0;
+        }
+        if (const char* value = std::getenv("SHADPS4_FARPOINT_LEFT_REACH")) {
+            const float reach = static_cast<float>(std::atof(value));
+            s.reach = reach >= 0.5f && reach <= 1.5f ? reach : 0.0f; // 0 turns the limit off
+        }
+        if (const char* value = std::getenv("SHADPS4_FARPOINT_CONTROLLER_OUTLINE")) {
+            s.controller_outline = std::strcmp(value, "1") == 0;
         }
         ParseVec3("SHADPS4_FARPOINT_FOREGRIP", s.foregrip);
         if (const char* value = std::getenv("SHADPS4_FARPOINT_GRAB_RADIUS")) {
@@ -607,6 +621,14 @@ static u64 LeftPose(PoseFn original, u8* self, s32 index, u32 hand, void* orient
     t_entry = entry;
     const u64 result = original(shadow, index, hand, orientation, position);
     t_entry = nullptr;
+    if ((result & 0xff) != 0 && position != nullptr) {
+        float at[3];
+        std::memcpy(at, position, sizeof(at));
+        for (int i = 0; i < 3; ++i) {
+            at[i] += g_reach_shift[i].load(std::memory_order_relaxed);
+        }
+        std::memcpy(position, at, sizeof(at));
+    }
     ((result & 0xff) != 0 ? g_left_answers : g_left_misses).fetch_add(1);
     return result;
 }
@@ -816,6 +838,18 @@ static void PS4_SYSV_ABI IsLeftHandedExecHook(u8* context, u8* frame, void* resu
     g_is_left_handed_exec(context, frame, result);
 }
 
+// When the right arm cannot reach where the controller is, the title's script holds the gun at
+// the arm's reach (UpdateWeaponAttachment with "broken") and the title fades in an outline of
+// the controller at its true place, on a flag that call sets and nothing else reads. The gun is
+// still held at the arm's reach; the flag is cleared so that the outline stays away.
+static ExecFn g_weapon_update_exec = nullptr;
+static void PS4_SYSV_ABI WeaponUpdateExecHook(u8* context, u8* frame, void* result) {
+    g_weapon_update_exec(context, frame, result);
+    if (!Config().controller_outline && context != nullptr && context == g_owner.load()) {
+        context[0xbad] = 0;
+    }
+}
+
 /// Points one script function object at a function above. Its native entry is stored somewhere
 /// in the object: found by value, and only changed if found exactly once.
 static bool PointScript(u64 object_global, u64 exec, ExecFn hook, ExecFn& original,
@@ -851,6 +885,11 @@ static void InstallScripts() {
     static bool attach = false, detach = false, grip = false, wrist = false; // game thread
     static bool is_detached = false;
     static bool is_left_handed = false;
+    static bool weapon_update = false;
+    if (!weapon_update) {
+        weapon_update = PointScript(WeaponUpdateScript, WeaponUpdateExec, &WeaponUpdateExecHook,
+                                    g_weapon_update_exec, "UpdateWeaponAttachment");
+    }
     if (!is_left_handed) {
         is_left_handed = PointScript(IsLeftHandedScript, IsLeftHandedExec, &IsLeftHandedExecHook,
                                      g_is_left_handed_exec, "IsLeftHanded");
@@ -962,7 +1001,6 @@ constexpr Native Natives[] = {
     {"UnlimitedAmmo", 0x47698c0, 0x1b3e70},
     {"UpdateControllerTracking", 0x47698c8, 0x1b3e90},
     {"UpdateSkin", 0x47698d0, 0x1b3eb0},
-    {"UpdateWeaponAttachment", 0x47698d8, 0x1b3f60},
 };
 constexpr size_t NativeCount = sizeof(Natives) / sizeof(Natives[0]);
 static std::array<ExecFn, NativeCount> g_census_original{};
@@ -1131,6 +1169,63 @@ static void UpdateHand(u8* component) {
         }
     }
     mode_before = mode;
+
+    // The reach limit. The arm is as long as its bones; the hand is asked to be no further
+    // from the shoulder than that.
+    float arm_length = 0.0f;
+    float reach_now = 0.0f;
+    Core::Vr::Vec3 shift{};
+    u8* const body = Read<u8*>(owner + 0x3f8);
+    u8* const root = Read<u8*>(owner + 0x928);
+    if (mode == Mode::Free && Config().reach > 0.0f && body != nullptr && root != nullptr) {
+        using NameFn = void(PS4_SYSV_ABI*)(u64* out, const char* text, s32 find_type);
+        static u64 bones[3]{}; // game thread
+        if (bones[0] == 0) {
+            const auto make_name = reinterpret_cast<NameFn>(g_base + 0x50b3f0);
+            make_name(&bones[1], "LeftForearm", 1);
+            make_name(&bones[2], "LeftWrist", 1);
+            make_name(&bones[0], "LeftArm", 1);
+        }
+        const auto body_socket = Read<SocketTransformFn>(Read<const u8*>(body) + 0x3b8);
+        alignas(16) GameTransform shoulder{}, elbow{}, wrist{}, hand_place{}, root_place{};
+        body_socket(&shoulder, body, bones[0], 0);
+        body_socket(&elbow, body, bones[1], 0);
+        body_socket(&wrist, body, bones[2], 0);
+        Read<SocketTransformFn>(Read<const u8*>(component) + 0x3b8)(&hand_place, component, 0, 0);
+        Read<SocketTransformFn>(Read<const u8*>(root) + 0x3b8)(&root_place, root, 0, 0);
+        const auto between = [](const GameTransform& a, const GameTransform& b) {
+            const float x = a.translation[0] - b.translation[0];
+            const float y = a.translation[1] - b.translation[1];
+            const float z = a.translation[2] - b.translation[2];
+            return std::sqrt(x * x + y * y + z * z);
+        };
+        arm_length = between(shoulder, elbow) + between(elbow, wrist);
+        // (Bones that are not found come back as the mesh's own place: lengths of nothing.)
+        if (arm_length > 30.0f && arm_length < 100.0f) {
+            // Where the controller itself is: the place asked for last, without the pull.
+            const Core::Vr::Vec3 before{g_reach_shift[0].load(), g_reach_shift[1].load(),
+                                        g_reach_shift[2].load()};
+            const Core::Vr::Vec3 pulled = Core::Vr::Rotate(root_place.rotation, before);
+            const Core::Vr::Vec3 from_shoulder{
+                hand_place.translation[0] - pulled.x - shoulder.translation[0],
+                hand_place.translation[1] - pulled.y - shoulder.translation[1],
+                hand_place.translation[2] - pulled.z - shoulder.translation[2]};
+            reach_now = std::sqrt(from_shoulder.x * from_shoulder.x +
+                                  from_shoulder.y * from_shoulder.y +
+                                  from_shoulder.z * from_shoulder.z);
+            const float limit = arm_length * Config().reach;
+            if (reach_now > limit && reach_now > 1.0f) {
+                const float back = limit / reach_now - 1.0f;
+                shift = Core::Vr::Rotate(Core::Vr::Conjugate(root_place.rotation),
+                                         {from_shoulder.x * back, from_shoulder.y * back,
+                                          from_shoulder.z * back});
+            }
+        }
+    }
+    g_reach_shift[0].store(shift.x);
+    g_reach_shift[1].store(shift.y);
+    g_reach_shift[2].store(shift.z);
+
     on_gun = (reinterpret_cast<CharacterFn>(g_base + IsDetachedFn)(owner) & 0xff) == 0;
     parent = Read<const u8*>(hand + 0xf0);
 
@@ -1157,6 +1252,10 @@ static void UpdateHand(u8* component) {
                  "{:.1f}); gun grip ({:.1f}, {:.1f}, {:.1f}) turn ({:.1f}, {:.1f}, {:.1f})",
                  hand_at[0], hand_at[1], hand_at[2], hand_turn[0], hand_turn[1], hand_turn[2],
                  grip_at[0], grip_at[1], grip_at[2], grip_turn[0], grip_turn[1], grip_turn[2]);
+        LOG_INFO(Lib_VrTracker,
+                 "Farpoint left hand reach: arm {:.1f} cm, controller {:.1f} cm from the "
+                 "shoulder, pulled in by ({:.1f}, {:.1f}, {:.1f})",
+                 arm_length, reach_now, shift.x, shift.y, shift.z);
         ReportCensus();
         const char* where = on_gun              ? "on the gun"
                             : parent == component ? "on the left controller"
