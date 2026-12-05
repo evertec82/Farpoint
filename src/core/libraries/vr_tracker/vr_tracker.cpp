@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -388,6 +389,17 @@ constexpr u64 AttachLeftHandFn = 0x15b420;
 constexpr u64 AttachToComponentFn = 0x1a7cc70;
 constexpr u64 KeepRelativeRules = 0x4b2afd0;
 constexpr u64 TrackedCharacterClass = 0x47676c0;
+// The script-callable functions the title's hand and arm animation asks: where each function
+// object is kept once made, and the native entry it holds.
+constexpr u64 AttachScript = 0x4769600;
+constexpr u64 AttachExec = 0x1b1b80;
+constexpr u64 DetachScript = 0x4769640;
+constexpr u64 DetachExec = 0x1b1d90;
+constexpr u64 GripPlaceScript = 0x47696d0; // GetLeftHandWeaponGripRelativeLocationAndRotation
+constexpr u64 GripPlaceExec = 0x1b23c0;
+constexpr u64 HandPlaceExec = 0x1b22c0; // GetLeftHandRelativeLocationAndRotation
+constexpr u64 WristScript = 0x47696f8;  // GetLeftWristTransform
+constexpr u64 WristExec = 0x1b2700;
 
 using PoseFn = u64(PS4_SYSV_ABI*)(u8* self, s32 index, u32 hand, void* orientation,
                                   void* position);
@@ -396,6 +408,28 @@ using ConvertFnT = void(PS4_SYSV_ABI*)(u64 unused, const u8* entry, u8* out, s64
                                        u8 flag);
 using CharacterFn = u64(PS4_SYSV_ABI*)(u8* character);
 using AttachFn = u64(PS4_SYSV_ABI*)(u8* child, u8* parent, const u8* rules, u64 socket);
+using ExecFn = void(PS4_SYSV_ABI*)(u8* context, u8* frame, void* result);
+using SocketTransformFn = void(PS4_SYSV_ABI*)(void* out, u8* self, u64 name, s32 space);
+
+/// Who has the left hand: the title (as shipped), the left controller, or the gun because the
+/// player holds it there.
+enum class Mode : u32 { Title, Free, Holding };
+static std::atomic<Mode> g_mode{Mode::Title};
+static std::atomic<u8*> g_owner{nullptr};
+static std::atomic<s64> g_mode_time{0};
+static s64 NowMs() {
+    return std::chrono::duration_cast<std::chrono::milliseconds>(
+               std::chrono::steady_clock::now().time_since_epoch())
+        .count();
+}
+/// The mode, for the character the hand component last ticked on, while it still ticks.
+static Mode ModeFor(const u8* character) {
+    if (character == nullptr || character != g_owner.load() ||
+        NowMs() - g_mode_time.load() > 500) {
+        return Mode::Title;
+    }
+    return g_mode.load();
+}
 
 static thread_local bool t_left_request = false;
 static thread_local const u8* t_entry = nullptr;
@@ -425,6 +459,7 @@ static Core::Vr::Quat AxisAngle(float x, float y, float z, float degrees) {
 struct Settings {
     int level = 2;
     Core::Vr::Vec3 hand_offset{};
+    Core::Vr::Vec3 hand_degrees{-45.0f, 0.0f, 0.0f};
     Core::Vr::Quat hand_rotation{0.0f, 0.0f, 0.0f, 1.0f};
     Core::Vr::Vec3 foregrip{0.0f, 0.0f, -0.25f};
     float radius = 0.20f;
@@ -437,14 +472,13 @@ static const Settings& Config() {
             s.level = std::clamp(std::atoi(value), 0, 2);
         }
         ParseVec3("SHADPS4_FARPOINT_LEFT_OFFSET", s.hand_offset);
-        Core::Vr::Vec3 degrees{};
-        if (ParseVec3("SHADPS4_FARPOINT_LEFT_ROTATION", degrees)) {
-            // Pitch about X, then yaw about Y, then roll about Z, in the controller's own axes.
-            s.hand_rotation = Core::Vr::Normalize(Core::Vr::Multiply(
-                Core::Vr::Multiply(AxisAngle(0.0f, 1.0f, 0.0f, degrees.y),
-                                   AxisAngle(1.0f, 0.0f, 0.0f, degrees.x)),
-                AxisAngle(0.0f, 0.0f, 1.0f, degrees.z)));
-        }
+        ParseVec3("SHADPS4_FARPOINT_LEFT_ROTATION", s.hand_degrees);
+        // Pitch about X (negative tips the fingers down), then yaw about Y, then roll about Z,
+        // in the controller's own axes.
+        s.hand_rotation = Core::Vr::Normalize(Core::Vr::Multiply(
+            Core::Vr::Multiply(AxisAngle(0.0f, 1.0f, 0.0f, s.hand_degrees.y),
+                               AxisAngle(1.0f, 0.0f, 0.0f, s.hand_degrees.x)),
+            AxisAngle(0.0f, 0.0f, 1.0f, s.hand_degrees.z)));
         ParseVec3("SHADPS4_FARPOINT_FOREGRIP", s.foregrip);
         if (const char* value = std::getenv("SHADPS4_FARPOINT_GRAB_RADIUS")) {
             const float radius = static_cast<float>(std::atof(value));
@@ -453,9 +487,11 @@ static const Settings& Config() {
             }
         }
         LOG_INFO(Lib_VrTracker,
-                 "Farpoint left hand: level {}, offset ({:.3f}, {:.3f}, {:.3f}), foregrip "
-                 "({:.3f}, {:.3f}, {:.3f}), grab radius {:.3f}",
-                 s.level, s.hand_offset.x, s.hand_offset.y, s.hand_offset.z, s.foregrip.x,
+                 "Farpoint left hand: level {}, offset ({:.3f}, {:.3f}, {:.3f}), rotation "
+                 "({:.1f}, {:.1f}, {:.1f}), foregrip ({:.3f}, {:.3f}, {:.3f}), grab radius "
+                 "{:.3f}",
+                 s.level, s.hand_offset.x, s.hand_offset.y, s.hand_offset.z, s.hand_degrees.x,
+                 s.hand_degrees.y, s.hand_degrees.z, s.foregrip.x,
                  s.foregrip.y, s.foregrip.z, s.radius);
         return s;
     }();
@@ -573,6 +609,115 @@ static u64 PS4_SYSV_ABI GunPoseHook(u8* self, s32 index, u32 hand, void* orienta
     return LeftPose(g_gun_pose, self, index, hand, orientation, position);
 }
 
+// The title's scripts decide for themselves when the hand goes on the gun or back to the body,
+// and aim the arm at the gun's grip. While the hand is the player's, those four script calls are
+// answered here instead: attach and detach do nothing, and the two that say where the arm should
+// reach answer with where the hand mesh is.
+static ExecFn g_attach_exec = nullptr;
+static ExecFn g_detach_exec = nullptr;
+static ExecFn g_grip_place_exec = nullptr;
+static ExecFn g_wrist_exec = nullptr;
+static std::atomic<u64> g_script_swallowed{};
+static std::atomic<u64> g_script_redirected{};
+
+/// What every native entry does once its parameters are read: step over the end marker.
+static void FinishFrame(u8* frame) {
+    u64 code = Read<u64>(frame + 0x20);
+    code += code != 0 ? 1 : 0;
+    std::memcpy(frame + 0x20, &code, sizeof(code));
+}
+static void PS4_SYSV_ABI AttachExecHook(u8* context, u8* frame, void* result) {
+    if (ModeFor(context) == Mode::Free) {
+        FinishFrame(frame);
+        g_script_swallowed.fetch_add(1);
+        return;
+    }
+    g_attach_exec(context, frame, result);
+}
+static void PS4_SYSV_ABI DetachExecHook(u8* context, u8* frame, void* result) {
+    if (ModeFor(context) != Mode::Title) {
+        FinishFrame(frame);
+        g_script_swallowed.fetch_add(1);
+        return;
+    }
+    g_detach_exec(context, frame, result);
+}
+static void PS4_SYSV_ABI GripPlaceExecHook(u8* context, u8* frame, void* result) {
+    if (ModeFor(context) == Mode::Free) {
+        // The same two outputs, measured to the hand mesh instead of the gun's grip.
+        g_script_redirected.fetch_add(1);
+        reinterpret_cast<ExecFn>(g_base + HandPlaceExec)(context, frame, result);
+        return;
+    }
+    g_grip_place_exec(context, frame, result);
+}
+static void PS4_SYSV_ABI WristExecHook(u8* context, u8* frame, void* result) {
+    u8* const hand = ModeFor(context) == Mode::Free ? Read<u8*>(context + 0x810) : nullptr;
+    if (hand == nullptr || result == nullptr) {
+        g_wrist_exec(context, frame, result);
+        return;
+    }
+    // The title asks the gun's mesh for its hand socket; the hand mesh sits at that socket when
+    // it is on the gun, so off the gun the hand mesh's own place is the same answer.
+    FinishFrame(frame);
+    alignas(16) u8 transform[0x30];
+    const auto socket_transform = Read<SocketTransformFn>(Read<const u8*>(hand) + 0x3b8);
+    socket_transform(transform, hand, 0, 1);
+    std::memcpy(result, transform, sizeof(transform));
+    g_script_redirected.fetch_add(1);
+}
+
+/// Points one script function object at a function above. Its native entry is stored somewhere
+/// in the object: found by value, and only changed if found exactly once.
+static bool PointScript(u64 object_global, u64 exec, ExecFn hook, ExecFn& original,
+                        const char* name) {
+    u8* const object = Read<u8*>(reinterpret_cast<const u8*>(g_base + object_global));
+    if (object == nullptr) {
+        return false; // not made yet
+    }
+    const u64 expected = g_base + exec;
+    int found = -1;
+    int count = 0;
+    for (int offset = 0x28; offset < 0x120; offset += 8) {
+        if (Read<u64>(object + offset) == expected) {
+            found = offset;
+            ++count;
+        }
+    }
+    const u64 target = reinterpret_cast<u64>(hook);
+    if (count != 1 || (target & 1) != 0) {
+        LOG_WARNING(Lib_VrTracker,
+                    "Farpoint left hand: script function {} not as expected ({} matches); left "
+                    "as it is",
+                    name, count);
+        return true; // do not try again
+    }
+    original = reinterpret_cast<ExecFn>(expected);
+    std::memcpy(object + found, &target, sizeof(target));
+    LOG_INFO(Lib_VrTracker, "Farpoint left hand: script function {} answered here (+{:#x})",
+             name, found);
+    return true;
+}
+static void InstallScripts() {
+    static bool attach = false, detach = false, grip = false, wrist = false; // game thread
+    if (!attach) {
+        attach = PointScript(AttachScript, AttachExec, &AttachExecHook, g_attach_exec,
+                             "AttachLeftHand");
+    }
+    if (!detach) {
+        detach = PointScript(DetachScript, DetachExec, &DetachExecHook, g_detach_exec,
+                             "DetachLeftHand");
+    }
+    if (!grip) {
+        grip = PointScript(GripPlaceScript, GripPlaceExec, &GripPlaceExecHook,
+                           g_grip_place_exec, "GetLeftHandWeaponGripRelativeLocationAndRotation");
+    }
+    if (!wrist) {
+        wrist = PointScript(WristScript, WristExec, &WristExecHook, g_wrist_exec,
+                            "GetLeftWristTransform");
+    }
+}
+
 /// Runs on the game thread after the left hand component has taken its pose.
 static void UpdateHand(u8* component) {
     if (component[0x68c] != 0) {
@@ -613,44 +758,66 @@ static void UpdateHand(u8* component) {
     }
 
     const HandInputs in = ReadInputs();
-    const bool following = component[0x68f] != 0 && in.tracked;
+    const bool following = Config().level >= 2 && component[0x68f] != 0 && in.tracked;
     static bool holding = false; // game thread only
-    bool want_gun;
+    Mode mode;
     if (!following) {
-        want_gun = true; // a controller put down leaves the hand on the gun
+        holding = false;
+        mode = Mode::Title; // a controller put down leaves the hand to the title
     } else if (!in.grip) {
         holding = false;
-        want_gun = false;
+        mode = Mode::Free;
     } else {
         if (in.gun_tracked && in.distance < Config().radius) {
             holding = true;
         }
-        want_gun = holding;
+        mode = holding ? Mode::Holding : Mode::Free;
     }
-
-    const bool on_gun =
-        (reinterpret_cast<CharacterFn>(g_base + IsDetachedFn)(owner) & 0xff) == 0;
-    const u8* const parent = Read<const u8*>(hand + 0xf0);
-    static u32 changes = 0;
     if (Config().level >= 2) {
-        if (on_gun && !want_gun) {
-            // As the title's own DetachLeftHand does, with the left controller's component for
-            // a parent. The hand sits at its parent's origin, as it does on the gun.
+        InstallScripts();
+    }
+    g_owner.store(owner);
+    g_mode.store(mode);
+    g_mode_time.store(NowMs());
+
+    const auto attach_to_gun = reinterpret_cast<CharacterFn>(g_base + AttachLeftHandFn);
+    bool on_gun = (reinterpret_cast<CharacterFn>(g_base + IsDetachedFn)(owner) & 0xff) == 0;
+    const u8* parent = Read<const u8*>(hand + 0xf0);
+    static u32 changes = 0;
+    static Mode mode_before = Mode::Title;
+    if (mode == Mode::Free && parent != component) {
+        // The title's AttachLeftHand leaves the hand at its parent's origin; from the gun, the
+        // hand then moves to the left controller's component keeping that, as the title's own
+        // DetachLeftHand moves it to the body.
+        if (!on_gun) {
+            attach_to_gun(owner);
+            on_gun = (reinterpret_cast<CharacterFn>(g_base + IsDetachedFn)(owner) & 0xff) == 0;
+        }
+        if (on_gun) {
             reinterpret_cast<AttachFn>(g_base + AttachToComponentFn)(
                 hand, component, reinterpret_cast<const u8*>(g_base + KeepRelativeRules), 0);
             if (changes++ < 40) {
-                LOG_INFO(Lib_VrTracker, "Farpoint left hand: let go of the gun");
-            }
-        } else if (!on_gun && parent == component && want_gun) {
-            reinterpret_cast<CharacterFn>(g_base + AttachLeftHandFn)(owner);
-            if (changes++ < 40) {
-                LOG_INFO(Lib_VrTracker,
-                         "Farpoint left hand: took hold of the gun ({}), {:.3f} m from the "
-                         "foregrip point",
-                         following ? "grip pressed" : "controller not followed", in.distance);
+                LOG_INFO(Lib_VrTracker, "Farpoint left hand: on the left controller");
             }
         }
+    } else if (mode != Mode::Free && parent == component) {
+        // Back to the gun: because the player holds it there, or for the title to place.
+        attach_to_gun(owner);
+        if (changes++ < 40) {
+            LOG_INFO(Lib_VrTracker,
+                     "Farpoint left hand: on the gun ({}), {:.3f} m from the foregrip point",
+                     mode == Mode::Holding ? "grip held" : "controller not followed",
+                     in.distance);
+        }
+    } else if (mode == Mode::Holding && mode_before != Mode::Holding && !on_gun) {
+        attach_to_gun(owner);
+        if (changes++ < 40) {
+            LOG_INFO(Lib_VrTracker, "Farpoint left hand: on the gun (grip held), from the body");
+        }
     }
+    mode_before = mode;
+    on_gun = (reinterpret_cast<CharacterFn>(g_base + IsDetachedFn)(owner) & 0xff) == 0;
+    parent = Read<const u8*>(hand + 0xf0);
 
     static u32 ticks = 0;
     static bool grip_before = false;
@@ -670,12 +837,16 @@ static void UpdateHand(u8* component) {
                             : parent == Read<const u8*>(owner + 0x3f8) ? "on the body"
                                                                        : "elsewhere";
         LOG_INFO(Lib_VrTracker,
-                 "Farpoint left hand{}: mesh {}, controller mode {}, followed {}, grip {}, "
+                 "Farpoint left hand{}: mesh {}, mode {}, script calls set aside {}, answered "
+                 "with the hand {}, controller mode {}, followed {}, grip {}, "
                  "left controller from the gun ({:.3f}, {:.3f}, {:.3f}) m, {:.3f} m from the "
                  "foregrip point; game left ({:.1f}, {:.1f}, {:.1f}) turn ({:.1f}, {:.1f}, "
                  "{:.1f}), game right ({:.1f}, {:.1f}, {:.1f}) turn ({:.1f}, {:.1f}, {:.1f}); "
                  "left poses answered {}, missed {}",
-                 pressed ? " (grip pressed)" : "", where, static_cast<u32>(owner[0xa70]), following, in.grip,
+                 pressed ? " (grip pressed)" : "", where,
+                 mode == Mode::Free ? "free" : mode == Mode::Holding ? "holding" : "title",
+                 g_script_swallowed.load(), g_script_redirected.load(),
+                 static_cast<u32>(owner[0xa70]), following, in.grip,
                  in.local.x, in.local.y, in.local.z, in.distance, left_at[0], left_at[1],
                  left_at[2], left_turn[0], left_turn[1], left_turn[2], right_at[0], right_at[1],
                  right_at[2], right_turn[0], right_turn[1], right_turn[2], g_left_answers.load(),
