@@ -1355,10 +1355,37 @@ struct OpenXrHost::Impl {
         const auto trigger = [](float value) {
             return value < 0.12f ? 0 : static_cast<int>(std::lround(value * 255.0f));
         };
+        // Farpoint walks the way the gun points: its movement code adds the gun's heading to
+        // the stick's direction. With SHADPS4_XR_MOVE_BY=head the stick is turned here by the
+        // angle from the gun's heading to the head's, so that the same sum comes out as the
+        // way the player looks. (A head or gun pointing nearly straight up or down has no
+        // heading: the last angle is kept.)
+        static const bool move_by_head = [] {
+            const char* value = std::getenv("SHADPS4_XR_MOVE_BY");
+            const bool enabled = value && std::string_view{value} == "head";
+            LOG_INFO(Core_Vr, "The stick moves the player the way the {} points",
+                     enabled ? "head" : "controller in the game");
+            return enabled;
+        }();
+        XrVector2f steer = move;
+        if (move_by_head) {
+            static float move_turn = 0.0f;
+            const XrVector3f head_forward = Rotate(head_pose.orientation, {0.0f, 0.0f, -1.0f});
+            const XrVector3f gun_forward =
+                Rotate(controller_pose.orientation, {0.0f, 0.0f, -1.0f});
+            if (std::hypot(head_forward.x, head_forward.z) > 0.25f &&
+                std::hypot(gun_forward.x, gun_forward.z) > 0.25f) {
+                move_turn = std::atan2(head_forward.x, -head_forward.z) -
+                            std::atan2(gun_forward.x, -gun_forward.z);
+            }
+            const float c = std::cos(move_turn);
+            const float s = std::sin(move_turn);
+            steer = {move.x * c + move.y * s, move.y * c - move.x * s};
+        }
         // A stick pushed away from the player says +1 here, and 0 on a gamepad.
         const std::array<int, 6> axes{
-            axis(move.x),
-            axis(-move.y),
+            axis(steer.x),
+            axis(-steer.y),
             gamepad_layout ? axis(finger.x) : 128,
             gamepad_layout ? axis(-finger.y) : 128,
             trigger(left_trigger),
