@@ -115,6 +115,11 @@ struct WatchHit {
     std::atomic<u32> tid{};
 };
 inline WatchHit g_watch_hits[64];
+// draws (0) and compute dispatches (1) the title issued
+inline std::atomic<u64> g_gpu_commands[2]{};
+inline void AddGpuCommand(int kind) {
+    g_gpu_commands[kind].fetch_add(1, std::memory_order_relaxed);
+}
 inline std::atomic<u64> g_watch_total{};
 // addresses of 1x1 render targets that are read back (set by the texture cache)
 inline std::atomic<u64> g_pixel_addrs[8]{};
@@ -371,6 +376,14 @@ inline void Report(State& s, Clock::time_point now) {
              "Probe: {:.1f} s, {} game frames ({:.1f}/s), frame time p50 {:.1f} ms, p95 {:.1f} ms, "
              "p99 {:.1f} ms, max {:.1f} ms, {} frames over 25 ms",
              seconds, frames, frames / std::max(seconds, 0.001), p50, p95, p99, max_iv, s.spikes);
+    {
+        const u64 draws = g_gpu_commands[0].exchange(0);
+        const u64 dispatches = g_gpu_commands[1].exchange(0);
+        const double per = frames != 0 ? 1.0 / frames : 0.0;
+        LOG_INFO(Render_Vulkan,
+                 "Probe: {} draws and {} compute dispatches ({:.0f} and {:.1f} a frame)", draws,
+                 dispatches, draws * per, dispatches * per);
+    }
     LOG_INFO(Render_Vulkan,
              "Probe: GPU thread waited for image readbacks {} times, {:.1f} ms (max {:.1f}); for "
              "buffer readbacks {} times, {:.1f} ms (max {:.1f})",

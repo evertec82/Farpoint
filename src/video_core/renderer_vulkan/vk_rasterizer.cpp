@@ -3,6 +3,7 @@
 
 #include <cstdlib>
 #include "common/debug.h"
+#include "common/farpoint_probe.h"
 #include "core/debug_state.h"
 #include "core/emulator_settings.h"
 #include "core/memory.h"
@@ -184,6 +185,7 @@ void Rasterizer::EliminateFastClear() {
 
 void Rasterizer::Draw(bool is_indexed, u32 index_offset) {
     RENDERER_TRACE;
+    Common::FarpointProbe::AddGpuCommand(0);
 
     scheduler.PopPendingOperations();
 
@@ -239,6 +241,7 @@ void Rasterizer::DrawIndirect(bool is_indexed, VAddr arg_address, u32 offset, u3
                               u32 max_count, VAddr count_address, u16 vertex_sgpr_offset,
                               u16 instance_sgpr_offset) {
     RENDERER_TRACE;
+    Common::FarpointProbe::AddGpuCommand(0);
 
     scheduler.PopPendingOperations();
 
@@ -318,6 +321,7 @@ void Rasterizer::DrawIndirect(bool is_indexed, VAddr arg_address, u32 offset, u3
 
 void Rasterizer::DispatchDirect() {
     RENDERER_TRACE;
+    Common::FarpointProbe::AddGpuCommand(1);
 
     scheduler.PopPendingOperations();
 
@@ -353,6 +357,7 @@ void Rasterizer::DispatchDirect() {
 
 void Rasterizer::DispatchIndirect(VAddr address, u32 offset, u32 size) {
     RENDERER_TRACE;
+    Common::FarpointProbe::AddGpuCommand(1);
 
     scheduler.PopPendingOperations();
 
