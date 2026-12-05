@@ -150,6 +150,90 @@ void Rasterizer::PrepareRenderState(const GraphicsPipeline* pipeline) {
     }
 }
 
+// A stencil clear that covers part of the target only (Farpoint: an effect missing from one
+// eye). The title draws both eyes into one wide target and clears the stencil buffer for one
+// eye at a time: a clearing draw (DB_RENDER_CONTROL.STENCIL_CLEAR_ENABLE) limited to that eye's
+// viewport and scissor. Hardware clears where that draw's pixels land. Clearing the whole
+// attachment instead, as a render pass load operation does, also wipes what the other eye has
+// in the stencil buffer at that moment. Such a clear is made as a clear of the rectangle,
+// inside the render pass. SHADPS4_PARTIAL_STENCIL_CLEAR=0 goes back to clearing everything.
+struct PartialStencilClear {
+    bool pending{};
+    vk::Rect2D rect{};
+    u32 value{};
+};
+static PartialStencilClear g_partial_stencil_clear; // GPU thread only
+static u64 g_stencil_clears_whole = 0;
+static u64 g_stencil_clears_partial = 0;
+static vk::Rect2D g_last_partial_clear{};
+
+static bool PartialStencilClearsEnabled() {
+    static const bool enabled = [] {
+        const char* value = std::getenv("SHADPS4_PARTIAL_STENCIL_CLEAR");
+        const bool on = value == nullptr || value[0] != '0';
+        LOG_INFO(Render_Vulkan, "Stencil clears limited to the clearing draw's rectangle: {}", on);
+        return on;
+    }();
+    return enabled;
+}
+
+/// Where a draw's pixels can land: its scissors and its first viewport, within the target.
+static vk::Rect2D DrawRect(const AmdGpu::Regs& regs, u32 width, u32 height) {
+    const bool offset = !regs.window_scissor.window_offset_disable;
+    const s32 dx = offset ? regs.window_offset.window_x_offset : 0;
+    const s32 dy = offset ? regs.window_offset.window_y_offset : 0;
+    s32 x0 = std::max({s32(regs.screen_scissor.top_left_x),
+                       s32(s16(regs.window_scissor.top_left_x)) + dx,
+                       s32(s16(regs.generic_scissor.top_left_x)) + dx, 0});
+    s32 y0 = std::max({s32(regs.screen_scissor.top_left_y),
+                       s32(s16(regs.window_scissor.top_left_y)) + dy,
+                       s32(s16(regs.generic_scissor.top_left_y)) + dy, 0});
+    s32 x1 = std::min({s32(regs.screen_scissor.bottom_right_x),
+                       s32(regs.window_scissor.bottom_right_x) + dx,
+                       s32(regs.generic_scissor.bottom_right_x) + dx, s32(width)});
+    s32 y1 = std::min({s32(regs.screen_scissor.bottom_right_y),
+                       s32(regs.window_scissor.bottom_right_y) + dy,
+                       s32(regs.generic_scissor.bottom_right_y) + dy, s32(height)});
+    if (regs.mode_control.vport_scissor_enable) {
+        x0 = std::max(x0, s32(s16(regs.viewport_scissors[0].top_left_x)));
+        y0 = std::max(y0, s32(s16(regs.viewport_scissors[0].top_left_y)));
+        x1 = std::min(x1, s32(regs.viewport_scissors[0].bottom_right_x));
+        y1 = std::min(y1, s32(regs.viewport_scissors[0].bottom_right_y));
+    }
+    const auto& vp = regs.viewports[0];
+    const auto& control = regs.viewport_control;
+    if (!regs.IsClipDisabled() && control.xscale_enable && control.xoffset_enable &&
+        control.yscale_enable && control.yoffset_enable && vp.xscale != 0.0f) {
+        const float half_x = std::abs(vp.xscale);
+        const float half_y = std::abs(vp.yscale);
+        x0 = std::max(x0, static_cast<s32>(std::floor(vp.xoffset - half_x)));
+        y0 = std::max(y0, static_cast<s32>(std::floor(vp.yoffset - half_y)));
+        x1 = std::min(x1, static_cast<s32>(std::ceil(vp.xoffset + half_x)));
+        y1 = std::min(y1, static_cast<s32>(std::ceil(vp.yoffset + half_y)));
+    }
+    x1 = std::max(x1, x0);
+    y1 = std::max(y1, y0);
+    return {{x0, y0}, {static_cast<u32>(x1 - x0), static_cast<u32>(y1 - y0)}};
+}
+
+static void ApplyPartialStencilClear(vk::CommandBuffer cmdbuf) {
+    if (!g_partial_stencil_clear.pending) {
+        return;
+    }
+    g_partial_stencil_clear.pending = false;
+    const auto& rect = g_partial_stencil_clear.rect;
+    if (rect.extent.width == 0 || rect.extent.height == 0) {
+        return;
+    }
+    const vk::ClearAttachment attachment = {
+        .aspectMask = vk::ImageAspectFlagBits::eStencil,
+        .clearValue = vk::ClearValue{.depthStencil = vk::ClearDepthStencilValue{
+                                         .depth = 0.0f, .stencil = g_partial_stencil_clear.value}},
+    };
+    const vk::ClearRect clear_rect = {.rect = rect, .baseArrayLayer = 0, .layerCount = 1};
+    cmdbuf.clearAttachments(attachment, clear_rect);
+}
+
 // Diagnostic (Farpoint: an effect seen in one eye only). The title draws both eyes into one
 // wide target, each eye through its own viewport. Draws with a pixel shader to wide colour
 // targets are counted per shader pair and eye, with the scissor each eye's draws were given.
@@ -292,6 +376,14 @@ static void EyeCensus(const AmdGpu::Regs& regs, const GraphicsPipeline* pipeline
              "Eye census {}: {} shader pairs the same in both eyes ({} of them blended), {} "
              "that differ",
              ++periods, even, blended.size(), uneven.size());
+    LOG_INFO(Render_Vulkan,
+             "Stencil clears in the last 10 s: {} of the whole target, {} of part of it (last "
+             "part: {},{} {}x{})",
+             g_stencil_clears_whole, g_stencil_clears_partial, g_last_partial_clear.offset.x,
+             g_last_partial_clear.offset.y, g_last_partial_clear.extent.width,
+             g_last_partial_clear.extent.height);
+    g_stencil_clears_whole = 0;
+    g_stencil_clears_partial = 0;
     const auto print = [](const char* kind, const Entry& e) {
         const Eye& l = e.eye[0];
         const Eye& r = e.eye[1];
@@ -393,6 +485,7 @@ void Rasterizer::Draw(bool is_indexed, u32 index_offset) {
     pipeline->BindResources(set_writes, push_data);
     UpdateDynamicState(pipeline, is_indexed);
     scheduler.BeginRendering(state);
+    ApplyPartialStencilClear(scheduler.CommandBuffer());
 
     const auto& vs_info = pipeline->GetStage(Shader::SwStage::Vertex);
     const auto& fetch_shader = pipeline->GetFetchShader();
@@ -467,6 +560,7 @@ void Rasterizer::DrawIndirect(bool is_indexed, VAddr arg_address, u32 offset, u3
     pipeline->BindResources(set_writes, push_data);
     UpdateDynamicState(pipeline, is_indexed);
     scheduler.BeginRendering(state);
+    ApplyPartialStencilClear(scheduler.CommandBuffer());
 
     const auto cmdbuf = scheduler.CommandBuffer();
     cmdbuf.bindPipeline(vk::PipelineBindPoint::eGraphics, pipeline->Handle());
@@ -1216,6 +1310,7 @@ void Rasterizer::BindTextures(const Shader::Info& stage, Shader::Backend::Bindin
 
 RenderState Rasterizer::BeginRendering(const GraphicsPipeline* pipeline) {
     attachment_feedback_loop = false;
+    g_partial_stencil_clear.pending = false;
     const auto& regs = liverpool->regs;
     const auto& key = pipeline->GetGraphicsKey();
     RenderState state;
@@ -1294,14 +1389,36 @@ RenderState Rasterizer::BeginRendering(const GraphicsPipeline* pipeline) {
             (regs.depth_render_control.depth_clear_enable && regs.depth_control.depth_enable &&
              regs.depth_control.depth_write_enable) ||
             texture_cache.IsMetaCleared(htile_address, slice);
-        const bool is_stencil_clear = regs.depth_render_control.stencil_clear_enable;
+        bool is_stencil_clear = regs.depth_render_control.stencil_clear_enable;
         texture_cache.TouchMeta(htile_address, slice, false);
         ASSERT(desc.view_info.range.extent.levels == 1 && !image.binding.needs_rebind);
 
         const bool has_stencil = image.info.props.has_stencil;
+        // A stencil clear that does not cover the whole target is made as a clear of its
+        // rectangle once rendering has begun (see PartialStencilClear).
+        bool partial_stencil_clear = false;
+        g_partial_stencil_clear.pending = false;
+        if (is_stencil_clear && has_stencil && regs.depth_buffer.StencilValid() &&
+            !desc.view_info.is_storage) {
+            const vk::Rect2D rect =
+                DrawRect(regs, image.info.size.width, image.info.size.height);
+            if (rect.extent.width < image.info.size.width ||
+                rect.extent.height < image.info.size.height) {
+                ++g_stencil_clears_partial;
+                g_last_partial_clear = rect;
+                if (PartialStencilClearsEnabled()) {
+                    partial_stencil_clear = true;
+                    is_stencil_clear = false;
+                    g_partial_stencil_clear = {true, rect, regs.stencil_clear};
+                }
+            } else {
+                ++g_stencil_clears_whole;
+            }
+        }
         // Stencil writes can be enabled while depth writes are off.
         const bool stencil_write =
-            has_stencil && regs.depth_control.stencil_enable && !desc.view_info.is_storage;
+            has_stencil && (regs.depth_control.stencil_enable || partial_stencil_clear) &&
+            !desc.view_info.is_storage;
         const auto new_layout = desc.view_info.is_storage
                                     ? has_stencil ? vk::ImageLayout::eDepthStencilAttachmentOptimal
                                                   : vk::ImageLayout::eDepthAttachmentOptimal
