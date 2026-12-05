@@ -43,7 +43,7 @@ inline bool Enabled() {
     return on;
 }
 
-enum class Wait : int { ImageReadback = 0, BufferReadback = 1 };
+enum class Wait : int { ImageReadback = 0, BufferReadback = 1, FrameBrake = 2 };
 
 inline double Ms(Clock::duration d) {
     return std::chrono::duration<double, std::milli>(d).count();
@@ -63,8 +63,8 @@ struct State {
     Clock::time_point period_start = Clock::now();
     Clock::time_point last_flip{};
     // since the last flip
-    double frame_wait_ms[2]{};
-    u64 frame_wait_n[2]{};
+    double frame_wait_ms[3]{};
+    u64 frame_wait_n[3]{};
     double frame_fault_ms{};
     u64 frame_faults{};
     u64 frame_fault_top_rip{};
@@ -74,9 +74,9 @@ struct State {
     // this period
     std::vector<double> intervals;
     u64 spikes{};
-    double wait_ms[2]{};
-    double wait_max[2]{};
-    u64 wait_n[2]{};
+    double wait_ms[3]{};
+    double wait_max[3]{};
+    u64 wait_n[3]{};
     std::map<u64, FaultSite> faults;
     double fault_ms{};
     u64 fault_n{};
@@ -375,6 +375,12 @@ inline void Report(State& s, Clock::time_point now) {
              "Probe: GPU thread waited for image readbacks {} times, {:.1f} ms (max {:.1f}); for "
              "buffer readbacks {} times, {:.1f} ms (max {:.1f})",
              s.wait_n[0], s.wait_ms[0], s.wait_max[0], s.wait_n[1], s.wait_ms[1], s.wait_max[1]);
+    if (s.wait_n[2] != 0) {
+        LOG_INFO(Render_Vulkan,
+                 "Probe: frame brake waited for the previous headset frame {} times, {:.1f} ms "
+                 "(max {:.1f})",
+                 s.wait_n[2], s.wait_ms[2], s.wait_max[2]);
+    }
     LOG_INFO(Render_Vulkan,
              "Probe: game threads blocked reading GPU-written memory {} times, {:.1f} ms total, "
              "from {} code sites",
@@ -527,7 +533,7 @@ inline void Report(State& s, Clock::time_point now) {
     s.period_start = now;
     iv.clear();
     s.spikes = 0;
-    for (int k = 0; k < 2; ++k) {
+    for (int k = 0; k < 3; ++k) {
         s.wait_ms[k] = s.wait_max[k] = 0.0;
         s.wait_n[k] = 0;
     }
@@ -570,7 +576,7 @@ inline void OnFlip() {
         }
     }
     s.last_flip = now;
-    for (int k = 0; k < 2; ++k) {
+    for (int k = 0; k < 3; ++k) {
         s.frame_wait_ms[k] = 0.0;
         s.frame_wait_n[k] = 0;
     }

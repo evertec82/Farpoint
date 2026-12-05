@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: Copyright 2024-2026 shadPS4 Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+#include "common/farpoint_probe.h"
 #include "common/debug.h"
 #include "common/elf_info.h"
 #include "common/io_file.h"
@@ -825,6 +826,24 @@ HmdFrames Presenter::PrepareHmdFrame(std::span<const AmdGpu::Image, 2> eye_textu
                                      u32& eye_height, bool packed_stereo,
                                      const std::optional<std::array<AmdGpu::Image, 2>>& overlay_textures,
                                      const std::array<std::array<float, 4>, 2>& overlay_uv) {
+    // Frame brake: before composing this headset frame, wait until the GPU has finished the
+    // previous one. Without any wait the title queues GPU work faster than the GPU and the
+    // headset's own copy can keep up (4 Dec: 58 frames a second delivered, 20 shown, 30-50 ms
+    // to hand each one over); the per-frame readback wait used to hide that. One frame in
+    // flight keeps CPU and GPU overlapping. SHADPS4_HMD_FRAME_BRAKE=0 turns it off.
+    static const bool frame_brake = [] {
+        const char* value = std::getenv("SHADPS4_HMD_FRAME_BRAKE");
+        const bool on = value == nullptr || value[0] != '0';
+        LOG_INFO(Render_Vulkan, "Headset frame brake (wait for the previous frame): {}", on);
+        return on;
+    }();
+    static u64 previous_hmd_tick = 0;
+    if (frame_brake && previous_hmd_tick != 0 && !draw_scheduler.IsFree(previous_hmd_tick)) {
+        const auto brake_start = Common::FarpointProbe::Clock::now();
+        draw_scheduler.Wait(previous_hmd_tick);
+        Common::FarpointProbe::AddWait(Common::FarpointProbe::Wait::FrameBrake, brake_start);
+    }
+
     // The guest hands the eyes over as plain textures; they were rendered as color targets, so
     // the cache already holds their contents.
     std::array<VideoCore::TextureCache::ImageDesc, 2> descs;
@@ -1096,6 +1115,7 @@ HmdFrames Presenter::PrepareHmdFrame(std::span<const AmdGpu::Image, 2> eye_textu
             target->ready_tick = draw_scheduler.CurrentTick();
         }
     }
+    previous_hmd_tick = draw_scheduler.CurrentTick();
     SubmitInfo info{};
     draw_scheduler.Flush(info);
     return {.shown = frame, .exported = local};
