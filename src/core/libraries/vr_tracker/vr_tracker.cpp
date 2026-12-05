@@ -658,20 +658,77 @@ static void PS4_SYSV_ABI GripPlaceExecHook(u8* context, u8* frame, void* result)
     }
     g_grip_place_exec(context, frame, result);
 }
+/// The engine's transform: rotation, then translation, then scale, 16 bytes each.
+struct GameTransform {
+    Core::Vr::Quat rotation;
+    float translation[4];
+    float scale[4];
+};
+static_assert(sizeof(GameTransform) == 0x30);
+
 static void PS4_SYSV_ABI WristExecHook(u8* context, u8* frame, void* result) {
     u8* const hand = ModeFor(context) == Mode::Free ? Read<u8*>(context + 0x810) : nullptr;
-    if (hand == nullptr || result == nullptr) {
+    // The gun's mesh, as the title's own function finds it.
+    u8* gun_mesh = nullptr;
+    if (hand != nullptr && result != nullptr &&
+        static_cast<s32>(context[0xaf8]) < Read<s32>(context + 0xba0)) {
+        u8* const weapon =
+            Read<u8*>(Read<const u8*>(context + 0xb98) + static_cast<u64>(context[0xaf8]) * 8);
+        if (weapon != nullptr) {
+            gun_mesh = reinterpret_cast<u8*>(
+                Read<CharacterFn>(Read<const u8*>(weapon) + 0x608)(weapon));
+        }
+    }
+    if (gun_mesh == nullptr) {
         g_wrist_exec(context, frame, result);
         return;
     }
-    // The title asks the gun's mesh for its hand socket; the hand mesh sits at that socket when
-    // it is on the gun, so off the gun the hand mesh's own place is the same answer.
+    // The title asks the gun's mesh for its hand socket, measured from the gun (the actor that
+    // owns the mesh), and its scripts carry that along with the gun. So the hand's place is
+    // answered the same way: measured from the gun. Where the gun is follows from one of its
+    // sockets asked both ways, in the world and from the gun.
     FinishFrame(frame);
-    alignas(16) u8 transform[0x30];
-    const auto socket_transform = Read<SocketTransformFn>(Read<const u8*>(hand) + 0x3b8);
-    socket_transform(transform, hand, 0, 1);
-    std::memcpy(result, transform, sizeof(transform));
-    g_script_calls[3].fetch_add(1);
+    using NameFn = void(PS4_SYSV_ABI*)(u64* out, const char* text, s32 find_type);
+    static std::atomic<u64> socket_name{0};
+    u64 name = socket_name.load();
+    if (name == 0) {
+        reinterpret_cast<NameFn>(g_base + 0x50b3f0)(&name, "SecondaryHandAttachment", 1);
+        socket_name.store(name);
+    }
+    const auto gun_socket = Read<SocketTransformFn>(Read<const u8*>(gun_mesh) + 0x3b8);
+    const auto hand_socket = Read<SocketTransformFn>(Read<const u8*>(hand) + 0x3b8);
+    alignas(16) GameTransform in_world{}, from_gun{}, hand_world{};
+    gun_socket(&in_world, gun_mesh, name, 0);
+    gun_socket(&from_gun, gun_mesh, name, 1);
+    hand_socket(&hand_world, hand, 0, 0);
+    const Core::Vr::Quat gun_turn = Core::Vr::Normalize(
+        Core::Vr::Multiply(in_world.rotation, Core::Vr::Conjugate(from_gun.rotation)));
+    const Core::Vr::Vec3 carried = Core::Vr::Rotate(
+        gun_turn, {from_gun.translation[0], from_gun.translation[1], from_gun.translation[2]});
+    const Core::Vr::Vec3 gun_at{in_world.translation[0] - carried.x,
+                                in_world.translation[1] - carried.y,
+                                in_world.translation[2] - carried.z};
+    const Core::Vr::Quat back = Core::Vr::Conjugate(gun_turn);
+    const Core::Vr::Vec3 place =
+        Core::Vr::Rotate(back, {hand_world.translation[0] - gun_at.x,
+                                hand_world.translation[1] - gun_at.y,
+                                hand_world.translation[2] - gun_at.z});
+    alignas(16) GameTransform answer = from_gun; // its scale
+    answer.rotation = Core::Vr::Normalize(Core::Vr::Multiply(back, hand_world.rotation));
+    answer.translation[0] = place.x;
+    answer.translation[1] = place.y;
+    answer.translation[2] = place.z;
+    std::memcpy(result, &answer, sizeof(answer));
+    if (g_script_calls[3].fetch_add(1) % 720 == 0) {
+        LOG_INFO(Lib_VrTracker,
+                 "Farpoint left hand wrist: gun socket from the gun ({:.1f}, {:.1f}, {:.1f}), in "
+                 "the world ({:.1f}, {:.1f}, {:.1f}); hand in the world ({:.1f}, {:.1f}, "
+                 "{:.1f}); answered ({:.1f}, {:.1f}, {:.1f}); scale {:.2f}",
+                 from_gun.translation[0], from_gun.translation[1], from_gun.translation[2],
+                 in_world.translation[0], in_world.translation[1], in_world.translation[2],
+                 hand_world.translation[0], hand_world.translation[1],
+                 hand_world.translation[2], place.x, place.y, place.z, from_gun.scale[0]);
+    }
 }
 static void PS4_SYSV_ABI IsDetachedExecHook(u8* context, u8* frame, void* result) {
     if (ModeFor(context) != Mode::Free || result == nullptr) {
