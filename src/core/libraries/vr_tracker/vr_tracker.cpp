@@ -1566,6 +1566,118 @@ static void Install(u64 base) {
 }
 } // namespace WideCull
 
+// SHADPS4_FARPOINT_SHADOWS_AROUND_PLAYER=1: the game fits each of the sun's shadow maps to the
+// slice of the left eye's view it serves: a sphere out in front of the head, which swings
+// round as the head turns, and with it the set of objects that may cast into the map. Here
+// the sphere is put around the eye instead, with the radius that still holds the whole slice
+// whichever way the head faces, and the casters' volume is made from a box around it. The
+// maps then depend on where the player stands and not on where they look, at the cost of
+// somewhat coarser maps (about a fifth for a headset's wide view).
+//
+// The fit (0x1a4b160) is called from one place in the shadow set-up (0x1a4a1ec). That call
+// is pointed at 16 unused bytes just before the fit, which jump to the function below.
+namespace ShadowFit {
+constexpr u64 CallSite = 0x1a4a1ec;    // e8 <rel32> -> 0x1a4b160
+constexpr u64 FitFn = 0x1a4b160;       // (light, view, cascade, precomputed, settings) -> sphere
+constexpr u64 Spare = 0x1a4b150;       // 16 bytes of 0x90 between two functions
+constexpr u64 CasterVolumeFn = 0x1a4bb70; // (light, corners[8], light direction, volume, plane, plane)
+struct Sphere {
+    float x, y, z, w;
+};
+using FitFnT = Sphere(PS4_SYSV_ABI*)(u8* light, u8* view, s32 cascade, u8 precomputed,
+                                     float* settings);
+using CasterVolumeFnT = void(PS4_SYSV_ABI*)(u8* light, const float* corners,
+                                            const float* direction, u8* volume, void* near_plane,
+                                            void* far_plane);
+static FitFnT g_fit = nullptr;
+static CasterVolumeFnT g_caster_volume = nullptr;
+
+static Sphere PS4_SYSV_ABI FitHook(u8* light, u8* view, s32 cascade, u8 precomputed,
+                                   float* settings) {
+    const Sphere fitted = g_fit(light, view, cascade, precomputed, settings);
+    if (light == nullptr || view == nullptr) {
+        return fitted;
+    }
+    const float origin[3]{Read<float>(view + 0x40c), Read<float>(view + 0x410),
+                          Read<float>(view + 0x414)};
+    const float p00 = Read<float>(view + 0x4d0);
+    const float p11 = Read<float>(view + 0x4e4);
+    const float dx = fitted.x - origin[0];
+    const float dy = fitted.y - origin[1];
+    const float dz = fitted.z - origin[2];
+    const float ahead = std::sqrt(dx * dx + dy * dy + dz * dz);
+    if (!(fitted.w > 1.0f) || !std::isfinite(ahead) || !(p00 > 0.05f) || !(p11 > 0.05f)) {
+        return fitted;
+    }
+    // Always enough: the fitted sphere lies wholly within this one.
+    float radius = ahead + fitted.w;
+    if (settings != nullptr) {
+        // The slice's far corners are the farthest points from the eye: far depth times the
+        // length of (1, tangent sideways, tangent up).
+        const float far_depth = std::max(settings[1], settings[4]);
+        // (The eye's wider side and taller side: the game's own fit takes the mean.)
+        const float sideways = (1.0f + std::abs(Read<float>(view + 0x4f0))) / p00;
+        const float upward = (1.0f + std::abs(Read<float>(view + 0x4f4))) / p11;
+        const float exact =
+            far_depth * std::sqrt(1.0f + sideways * sideways + upward * upward) * 1.02f;
+        if (exact > std::max(fitted.w, ahead) && exact < radius) {
+            radius = exact;
+        }
+        // The casters: whatever can throw a shadow into a box around the sphere, set out as
+        // the game sets out a slice (near four corners, then far four; right and up, right
+        // and down, left and up, left and down), along fixed axes.
+        float corners[24];
+        for (int corner = 0; corner < 8; ++corner) {
+            corners[corner * 3 + 0] = origin[0] + (corner < 4 ? -radius : radius);
+            corners[corner * 3 + 1] = origin[1] + ((corner & 2) == 0 ? radius : -radius);
+            corners[corner * 3 + 2] = origin[2] + ((corner & 1) == 0 ? radius : -radius);
+        }
+        const float direction[3]{-Read<float>(light + 0x20), -Read<float>(light + 0x30),
+                                 -Read<float>(light + 0x40)};
+        alignas(16) float near_plane[4];
+        alignas(16) float far_plane[4];
+        g_caster_volume(light, corners, direction, reinterpret_cast<u8*>(settings) + 0x20,
+                        near_plane, far_plane);
+    }
+    static std::atomic<u32> logged{0};
+    if (logged.fetch_add(1, std::memory_order_relaxed) < 8) {
+        LOG_INFO(Lib_VrTracker,
+                 "Farpoint shadow fit: cascade {}: the game's sphere is {:.0f} cm ahead with "
+                 "radius {:.0f} cm; now around the eye with radius {:.0f} cm",
+                 cascade, ahead, fitted.w, radius);
+    }
+    return {origin[0], origin[1], origin[2], radius};
+}
+
+static void Install(u64 base) {
+    const char* value = std::getenv("SHADPS4_FARPOINT_SHADOWS_AROUND_PLAYER");
+    if (value == nullptr || value[0] != '1') {
+        return;
+    }
+    u8* const call = reinterpret_cast<u8*>(base + CallSite);
+    u8* const spare = reinterpret_cast<u8*>(base + Spare);
+    const bool call_as_expected =
+        call[0] == 0xe8 && static_cast<s64>(CallSite) + 5 + Read<s32>(call + 1) ==
+                               static_cast<s64>(FitFn);
+    const bool spare_as_expected =
+        std::all_of(spare, spare + 16, [](u8 byte) { return byte == 0x90; });
+    if (!call_as_expected || !spare_as_expected) {
+        LOG_WARNING(Lib_VrTracker, "Farpoint shadow fit: the game's code is not as expected");
+        return;
+    }
+    g_fit = reinterpret_cast<FitFnT>(base + FitFn);
+    g_caster_volume = reinterpret_cast<CasterVolumeFnT>(base + CasterVolumeFn);
+    // jmp [rip+0]; <address>
+    u8 stub[14]{0xff, 0x25, 0x00, 0x00, 0x00, 0x00};
+    const u64 hook = reinterpret_cast<u64>(&FitHook);
+    std::memcpy(stub + 6, &hook, sizeof(hook));
+    std::memcpy(spare, stub, sizeof(stub));
+    const s32 to_spare = static_cast<s32>(static_cast<s64>(Spare) - static_cast<s64>(CallSite) - 5);
+    std::memcpy(call + 1, &to_spare, sizeof(to_spare));
+    LOG_INFO(Lib_VrTracker, "Farpoint shadow fit: installed");
+}
+} // namespace ShadowFit
+
 static void Install() {
     static std::atomic<bool> done{false};
     if (done.exchange(true)) {
@@ -1581,6 +1693,7 @@ static void Install() {
     Cheats::Install(base);
     RightEye::Apply(base, true);
     WideCull::Install(base);
+    ShadowFit::Install(base);
     if (Config().level == 0) {
         return;
     }
