@@ -1402,6 +1402,62 @@ static void Install(u64 base) {
 }
 } // namespace Cheats
 
+// SHADPS4_FARPOINT_RIGHT_EYE_CULLING=1: the game works out which objects are in view for the
+// left eye and uses the answer for the right eye as well (its r.OcclusionNoRightEye setting,
+// 1 as shipped). A headset that shows more toward the temple than toward the nose then loses
+// distant objects at the right eye's outer edge. With the setting at 0 the right eye is
+// worked out by itself, at the cost of that work.
+namespace RightEye {
+constexpr u64 SettingPointer = 0x4ae0510; // -> two ints: the game thread's and the renderer's
+static bool g_wanted = false;
+static u64 g_image = 0;
+static void Apply(u64 base, bool first) {
+    if (first) {
+        g_image = base;
+        const char* value = std::getenv("SHADPS4_FARPOINT_RIGHT_EYE_CULLING");
+        g_wanted = value != nullptr && value[0] == '1';
+    }
+    if (!g_wanted) {
+        return;
+    }
+    auto* const values = Read<s32*>(reinterpret_cast<const u8*>(base + SettingPointer));
+    if (values == nullptr) {
+        if (first) {
+            LOG_WARNING(Lib_VrTracker, "Farpoint right eye: the setting is not there yet");
+        }
+        return;
+    }
+    const s32 game = values[0];
+    const s32 render = values[1];
+    if (game == 0 && render == 0) {
+        return;
+    }
+    if ((game != 0 && game != 1) || (render != 0 && render != 1)) {
+        if (first) {
+            LOG_WARNING(Lib_VrTracker,
+                        "Farpoint right eye: the setting holds {} and {}, not as expected; left "
+                        "as it is",
+                        game, render);
+        }
+        g_wanted = false;
+        return;
+    }
+    values[0] = 0;
+    values[1] = 0;
+    LOG_INFO(Lib_VrTracker,
+             "Farpoint right eye: objects in view are now worked out for each eye (the setting "
+             "was {} and {})",
+             game, render);
+}
+// The game may set it again (a level load, a settings screen); looked at now and then.
+static void Again() {
+    static std::atomic<u32> calls{0};
+    if (g_wanted && g_image != 0 && (calls.fetch_add(1, std::memory_order_relaxed) & 0x3ff) == 0) {
+        Apply(g_image, false);
+    }
+}
+} // namespace RightEye
+
 static void Install() {
     static std::atomic<bool> done{false};
     if (done.exchange(true)) {
@@ -1415,6 +1471,7 @@ static void Install() {
         return;
     }
     Cheats::Install(base);
+    RightEye::Apply(base, true);
     if (Config().level == 0) {
         return;
     }
@@ -1464,6 +1521,7 @@ s32 PS4_SYSV_ABI sceVrTrackerGetResult(const OrbisVrTrackerGetResultParam* param
     }
 
     FarpointLeftHand::Install();
+    FarpointLeftHand::RightEye::Again();
     const bool left_request = FarpointLeftHand::t_left_request;
     const s32 handle = param->handle;
     const bool is_hmd = handle == g_hmd_handle;
