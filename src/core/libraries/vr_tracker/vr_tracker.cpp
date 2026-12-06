@@ -13,6 +13,7 @@
 #include <mutex>
 #include <optional>
 #include <string>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -1415,6 +1416,8 @@ struct Held {
     float f{};
     s32 i{};
     u8* data{}; // two values: game thread's, renderer's
+    u8* variable{};
+    bool by_text{}; // no plain data: set through the variable's own "set from text"
     bool given_up{};
     bool on{true};  // held at the wanted value; off: held at what the game had
     bool has_was{}; // what the game had when first seen
@@ -1423,6 +1426,8 @@ struct Held {
 };
 static std::array<Held, 16> g_held;
 static u32 g_count = 0;
+static std::thread::id g_game_thread;
+static std::atomic<bool> g_text_pending{false};
 
 static void Parse() {
     const char* text = std::getenv("SHADPS4_FARPOINT_CVARS");
@@ -1473,14 +1478,56 @@ static void Apply(u64 base) {
                 continue;
             }
             const u8* const table = Read<const u8*>(variable);
+            held.variable = variable;
             held.data = Read<DataFn>(table + (held.is_float ? 0x40 : 0x38))(variable);
-            if (held.data == nullptr) {
-                LOG_WARNING(Lib_VrTracker,
-                            "Farpoint setting {}: not a plain {} setting; left as it is",
-                            held.name, held.is_float ? "float" : "integer");
-                held.given_up = true;
+            held.by_text = held.data == nullptr;
+        }
+        if (held.by_text) {
+            // A setting that refers to a value kept elsewhere. It is read with the variable's
+            // "as integer" / "as float" (+0x68 / +0x70) and set with its "set from text"
+            // (+0x60) at the console's priority, on the game thread only.
+            if (std::this_thread::get_id() != g_game_thread) {
+                g_text_pending.store(true, std::memory_order_relaxed);
                 continue;
             }
+            using GetIntFn = s32(PS4_SYSV_ABI*)(u8* variable);
+            using GetFloatFn = float(PS4_SYSV_ABI*)(u8* variable);
+            using SetFn = void(PS4_SYSV_ABI*)(u8* variable, const char16_t* value, u32 set_by);
+            const u8* const table = Read<const u8*>(held.variable);
+            std::string wanted;
+            bool differs = false;
+            std::string had;
+            if (held.is_float) {
+                const float now = Read<GetFloatFn>(table + 0x70)(held.variable);
+                if (!held.has_was) {
+                    held.has_was = true;
+                    held.was_f = now;
+                }
+                const float value = held.on ? held.f : held.was_f;
+                differs = now != value;
+                wanted = std::to_string(value);
+                had = std::to_string(now);
+            } else {
+                const s32 now = Read<GetIntFn>(table + 0x68)(held.variable);
+                if (!held.has_was) {
+                    held.has_was = true;
+                    held.was_i = now;
+                }
+                const s32 value = held.on ? held.i : held.was_i;
+                differs = now != value;
+                wanted = std::to_string(value);
+                had = std::to_string(now);
+            }
+            if (differs) {
+                char16_t text[32]{};
+                for (size_t at = 0; at < wanted.size() && at < 31; ++at) {
+                    text[at] = static_cast<char16_t>(wanted[at]);
+                }
+                Read<SetFn>(table + 0x60)(held.variable, text, 0x09000000);
+                LOG_INFO(Lib_VrTracker, "Farpoint setting {}: set to {} from text (it was {})",
+                         held.name, wanted, had);
+            }
+            continue;
         }
         if (held.is_float) {
             const float game = Read<float>(held.data);
@@ -1573,6 +1620,7 @@ static float g_shadow_scale = -1.0f;
 static void Apply(u64 base, bool first) {
     if (first) {
         g_image = base;
+        Cvars::g_game_thread = std::this_thread::get_id();
         Cvars::Parse();
         Cvars::Apply(base);
         if (const char* scale = std::getenv("SHADPS4_FARPOINT_SHADOW_SCALE");
@@ -1658,6 +1706,11 @@ static void Again() {
         return;
     }
     const u32 call = calls.fetch_add(1, std::memory_order_relaxed);
+    if (Cvars::g_text_pending.load(std::memory_order_relaxed) &&
+        std::this_thread::get_id() == Cvars::g_game_thread) {
+        Cvars::g_text_pending.store(false, std::memory_order_relaxed);
+        Cvars::Apply(g_image);
+    }
     if ((call & 0x7) == 0) {
         static std::atomic<bool> busy{false};
         if (!busy.exchange(true)) {
