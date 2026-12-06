@@ -1411,9 +1411,17 @@ namespace RightEye {
 constexpr u64 SettingPointer = 0x4ae0510; // -> two ints: the game thread's and the renderer's
 static bool g_wanted = false;
 static u64 g_image = 0;
+static float g_shadow_scale = -1.0f;
 static void Apply(u64 base, bool first) {
     if (first) {
         g_image = base;
+        if (const char* scale = std::getenv("SHADPS4_FARPOINT_SHADOW_SCALE");
+            scale != nullptr && *scale != '\0') {
+            const float wanted = static_cast<float>(std::atof(scale));
+            if (wanted >= 0.0f && wanted <= 2.0f) {
+                g_shadow_scale = wanted;
+            }
+        }
         const char* value = std::getenv("SHADPS4_FARPOINT_RIGHT_EYE_CULLING");
         g_wanted = value != nullptr && value[0] == '1';
     }
@@ -1449,12 +1457,50 @@ static void Apply(u64 base, bool first) {
              "was {} and {})",
              game, render);
 }
-// The game may set it again (a level load, a settings screen); looked at now and then.
+// SHADPS4_FARPOINT_SHADOW_SCALE=<0 to 2>: the game's r.Shadow.DistanceScale, which scales how
+// far from the camera the sun's detailed (near) shadow maps reach (15 m in the Prologue at 1;
+// the game itself limits the scale to 2). For finding out whether shadows that change as the
+// head turns do so where the detailed maps end. The setting's place is known to the game only
+// once it has drawn a shadow, so it is looked for now and then.
+constexpr u64 ShadowScalePointer = 0x4b25e18; // -> two floats: game thread's, renderer's
+static void ApplyShadowScale(u64 base) {
+    if (g_shadow_scale < 0.0f) {
+        return;
+    }
+    auto* const values = Read<float*>(reinterpret_cast<const u8*>(base + ShadowScalePointer));
+    if (values == nullptr) {
+        return;
+    }
+    const float game = values[0];
+    const float render = values[1];
+    if (game == g_shadow_scale && render == g_shadow_scale) {
+        return;
+    }
+    const auto plausible = [](float value) { return value >= 0.0f && value <= 16.0f; };
+    if (!plausible(game) || !plausible(render)) {
+        LOG_WARNING(Lib_VrTracker,
+                    "Farpoint shadow scale: the setting holds {} and {}, not as expected; left "
+                    "as it is",
+                    game, render);
+        g_shadow_scale = -1.0f;
+        return;
+    }
+    values[0] = g_shadow_scale;
+    values[1] = g_shadow_scale;
+    LOG_INFO(Lib_VrTracker, "Farpoint shadow scale: set to {} (it was {} and {})", g_shadow_scale,
+             game, render);
+}
+
+// The game may set these again (a level load, a settings screen); looked at now and then.
 static void Again() {
     static std::atomic<u32> calls{0};
-    if (g_wanted && g_image != 0 && (calls.fetch_add(1, std::memory_order_relaxed) & 0x3ff) == 0) {
+    if (g_image == 0 || (calls.fetch_add(1, std::memory_order_relaxed) & 0x3ff) != 0) {
+        return;
+    }
+    if (g_wanted) {
         Apply(g_image, false);
     }
+    ApplyShadowScale(g_image);
 }
 } // namespace RightEye
 
