@@ -1416,6 +1416,10 @@ struct Held {
     s32 i{};
     u8* data{}; // two values: game thread's, renderer's
     bool given_up{};
+    bool on{true};  // held at the wanted value; off: held at what the game had
+    bool has_was{}; // what the game had when first seen
+    float was_f{};
+    s32 was_i{};
 };
 static std::array<Held, 16> g_held;
 static u32 g_count = 0;
@@ -1481,24 +1485,79 @@ static void Apply(u64 base) {
         if (held.is_float) {
             const float game = Read<float>(held.data);
             const float render = Read<float>(held.data + 4);
-            if (game != held.f || render != held.f) {
-                std::memcpy(held.data, &held.f, 4);
-                std::memcpy(held.data + 4, &held.f, 4);
+            if (!held.has_was) {
+                held.has_was = true;
+                held.was_f = game;
+            }
+            const float wanted = held.on ? held.f : held.was_f;
+            if (game != wanted || render != wanted) {
+                std::memcpy(held.data, &wanted, 4);
+                std::memcpy(held.data + 4, &wanted, 4);
                 LOG_INFO(Lib_VrTracker, "Farpoint setting {}: set to {} (it was {} and {})",
-                         held.name, held.f, game, render);
+                         held.name, wanted, game, render);
             }
         } else {
             const s32 game = Read<s32>(held.data);
             const s32 render = Read<s32>(held.data + 4);
-            if (game != held.i || render != held.i) {
-                std::memcpy(held.data, &held.i, 4);
-                std::memcpy(held.data + 4, &held.i, 4);
+            if (!held.has_was) {
+                held.has_was = true;
+                held.was_i = game;
+            }
+            const s32 wanted = held.on ? held.i : held.was_i;
+            if (game != wanted || render != wanted) {
+                std::memcpy(held.data, &wanted, 4);
+                std::memcpy(held.data + 4, &wanted, 4);
                 LOG_INFO(Lib_VrTracker, "Farpoint setting {}: set to {} (it was {} and {})",
-                         held.name, held.i, game, render);
+                         held.name, wanted, game, render);
             }
         }
     }
 }
+
+// Ctrl+Shift+1 to 9 switch the first nine settings of the list between the wanted value and
+// what the game had; Ctrl+Shift+0 switches them all together. A high beep says a setting is
+// now held at the wanted value, a low one that it is back to the game's.
+#ifdef _WIN32
+extern "C" __declspec(dllimport) short __stdcall GetAsyncKeyState(int key);
+extern "C" __declspec(dllimport) int __stdcall Beep(unsigned long frequency,
+                                                    unsigned long milliseconds);
+static void Keys(u64 base) {
+    static std::array<bool, 10> was_down{};
+    if (g_count == 0) {
+        return;
+    }
+    const bool chord = (GetAsyncKeyState(0x11) & 0x8000) != 0 && // Ctrl
+                       (GetAsyncKeyState(0x10) & 0x8000) != 0;   // Shift
+    for (int digit = 0; digit < 10; ++digit) {
+        const bool down = chord && (GetAsyncKeyState('0' + digit) & 0x8000) != 0;
+        const bool pressed = down && !was_down[digit];
+        was_down[digit] = down;
+        if (!pressed) {
+            continue;
+        }
+        bool now_on = false;
+        if (digit == 0) {
+            now_on = !g_held[0].on;
+            for (u32 index = 0; index < g_count; ++index) {
+                g_held[index].on = now_on;
+            }
+            LOG_INFO(Lib_VrTracker, "Farpoint settings: all {}", now_on ? "held" : "as the game's");
+        } else if (static_cast<u32>(digit) <= g_count) {
+            Held& held = g_held[digit - 1];
+            held.on = !held.on;
+            now_on = held.on;
+            LOG_INFO(Lib_VrTracker, "Farpoint setting {} ({}): {}", digit, held.name,
+                     now_on ? "held" : "as the game's");
+        } else {
+            continue;
+        }
+        Apply(base);
+        Beep(now_on ? 1320 : 440, 70);
+    }
+}
+#else
+static void Keys(u64) {}
+#endif
 } // namespace Cvars
 
 // SHADPS4_FARPOINT_RIGHT_EYE_CULLING=1: the game works out which objects are in view for the
@@ -1595,7 +1654,18 @@ static void ApplyShadowScale(u64 base) {
 // The game may set these again (a level load, a settings screen); looked at now and then.
 static void Again() {
     static std::atomic<u32> calls{0};
-    if (g_image == 0 || (calls.fetch_add(1, std::memory_order_relaxed) & 0x3ff) != 0) {
+    if (g_image == 0) {
+        return;
+    }
+    const u32 call = calls.fetch_add(1, std::memory_order_relaxed);
+    if ((call & 0x7) == 0) {
+        static std::atomic<bool> busy{false};
+        if (!busy.exchange(true)) {
+            Cvars::Keys(g_image);
+            busy.store(false);
+        }
+    }
+    if ((call & 0x3ff) != 0) {
         return;
     }
     if (g_wanted) {
