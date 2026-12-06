@@ -1402,6 +1402,105 @@ static void Install(u64 base) {
 }
 } // namespace Cheats
 
+// SHADPS4_FARPOINT_CVARS="name=value;name=value": engine settings (console variables) to hold
+// at the given values, for trying things without a new build. A value with a '.' is taken as
+// a float, any other as an integer. The game's console manager is asked for each by name
+// (as the game's own code does), and the two copies of the value it keeps, the game thread's
+// and the renderer's, are both written. Settings of other kinds are reported and skipped.
+namespace Cvars {
+constexpr u64 Manager = 0x4770558; // -> the console manager object
+struct Held {
+    std::string name;
+    bool is_float{};
+    float f{};
+    s32 i{};
+    u8* data{}; // two values: game thread's, renderer's
+    bool given_up{};
+};
+static std::array<Held, 16> g_held;
+static u32 g_count = 0;
+
+static void Parse() {
+    const char* text = std::getenv("SHADPS4_FARPOINT_CVARS");
+    if (text == nullptr) {
+        return;
+    }
+    std::string rest{text};
+    while (!rest.empty() && g_count < g_held.size()) {
+        const size_t end = rest.find(';');
+        const std::string item = rest.substr(0, end);
+        rest = end == std::string::npos ? std::string{} : rest.substr(end + 1);
+        const size_t equals = item.find('=');
+        if (equals == std::string::npos || equals == 0 || equals + 1 >= item.size()) {
+            continue;
+        }
+        Held& held = g_held[g_count++];
+        held.name = item.substr(0, equals);
+        const std::string value = item.substr(equals + 1);
+        held.is_float = value.find('.') != std::string::npos;
+        held.f = static_cast<float>(std::atof(value.c_str()));
+        held.i = static_cast<s32>(std::atol(value.c_str()));
+    }
+}
+
+static void Apply(u64 base) {
+    using FindFn = u8*(PS4_SYSV_ABI*)(u8* manager, const char16_t* name);
+    using DataFn = u8*(PS4_SYSV_ABI*)(u8* variable);
+    for (u32 index = 0; index < g_count; ++index) {
+        Held& held = g_held[index];
+        if (held.given_up) {
+            continue;
+        }
+        if (held.data == nullptr) {
+            u8* const manager = Read<u8*>(reinterpret_cast<const u8*>(base + Manager));
+            if (manager == nullptr) {
+                return;
+            }
+            char16_t name[96]{};
+            for (size_t at = 0; at < held.name.size() && at < 95; ++at) {
+                name[at] = static_cast<char16_t>(static_cast<unsigned char>(held.name[at]));
+            }
+            const u8* const manager_table = Read<const u8*>(manager);
+            u8* const variable = Read<FindFn>(manager_table + 0x88)(manager, name);
+            if (variable == nullptr) {
+                LOG_WARNING(Lib_VrTracker, "Farpoint setting {}: the game has none by that name",
+                            held.name);
+                held.given_up = true;
+                continue;
+            }
+            const u8* const table = Read<const u8*>(variable);
+            held.data = Read<DataFn>(table + (held.is_float ? 0x40 : 0x38))(variable);
+            if (held.data == nullptr) {
+                LOG_WARNING(Lib_VrTracker,
+                            "Farpoint setting {}: not a plain {} setting; left as it is",
+                            held.name, held.is_float ? "float" : "integer");
+                held.given_up = true;
+                continue;
+            }
+        }
+        if (held.is_float) {
+            const float game = Read<float>(held.data);
+            const float render = Read<float>(held.data + 4);
+            if (game != held.f || render != held.f) {
+                std::memcpy(held.data, &held.f, 4);
+                std::memcpy(held.data + 4, &held.f, 4);
+                LOG_INFO(Lib_VrTracker, "Farpoint setting {}: set to {} (it was {} and {})",
+                         held.name, held.f, game, render);
+            }
+        } else {
+            const s32 game = Read<s32>(held.data);
+            const s32 render = Read<s32>(held.data + 4);
+            if (game != held.i || render != held.i) {
+                std::memcpy(held.data, &held.i, 4);
+                std::memcpy(held.data + 4, &held.i, 4);
+                LOG_INFO(Lib_VrTracker, "Farpoint setting {}: set to {} (it was {} and {})",
+                         held.name, held.i, game, render);
+            }
+        }
+    }
+}
+} // namespace Cvars
+
 // SHADPS4_FARPOINT_RIGHT_EYE_CULLING=1: the game works out which objects are in view for the
 // left eye and uses the answer for the right eye as well (its r.OcclusionNoRightEye setting,
 // 1 as shipped). A headset that shows more toward the temple than toward the nose then loses
@@ -1415,6 +1514,8 @@ static float g_shadow_scale = -1.0f;
 static void Apply(u64 base, bool first) {
     if (first) {
         g_image = base;
+        Cvars::Parse();
+        Cvars::Apply(base);
         if (const char* scale = std::getenv("SHADPS4_FARPOINT_SHADOW_SCALE");
             scale != nullptr && *scale != '\0') {
             const float wanted = static_cast<float>(std::atof(scale));
@@ -1501,6 +1602,7 @@ static void Again() {
         Apply(g_image, false);
     }
     ApplyShadowScale(g_image);
+    Cvars::Apply(g_image);
 }
 } // namespace RightEye
 
