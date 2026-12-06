@@ -16,6 +16,11 @@
 
 namespace Core::Vr {
 
+/// How far (metres) every tracked position is lowered at the moment, for crouching from the
+/// controller: the headset, the gun and the hands all go down together, as when the player
+/// ducks. Set by the VR host, used where host positions become tracker positions.
+inline std::atomic<float> g_crouch_drop{0.0f};
+
 struct Vec3 {
     float x{};
     float y{};

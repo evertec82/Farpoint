@@ -1382,12 +1382,46 @@ struct OpenXrHost::Impl {
             const float s = std::sin(move_turn);
             steer = {move.x * c + move.y * s, move.y * c - move.x * s};
         }
+        // SHADPS4_XR_CROUCH=<metres>: the right stick pulled down crouches, and pulled down
+        // again stands up. Every tracked position is lowered by that much over a third of a
+        // second (see g_crouch_drop), which the title sees as the player ducking. The stick's
+        // up and down no longer reach the title while this is on.
+        static const float crouch_depth = [] {
+            const char* value = std::getenv("SHADPS4_XR_CROUCH");
+            const float depth = value ? static_cast<float>(std::atof(value)) : 0.0f;
+            const float result = depth >= 0.05f && depth <= 1.2f ? depth : 0.0f;
+            LOG_INFO(Core_Vr, "Crouching with the right stick: {} m (0 = off)", result);
+            return result;
+        }();
+        float look_y = finger.y;
+        if (crouch_depth > 0.0f && gamepad_layout) {
+            static bool crouched = false;
+            static bool pulled = false;
+            static float drop = 0.0f;
+            static auto before = Clock::now();
+            const auto now = Clock::now();
+            const float elapsed =
+                std::clamp(std::chrono::duration<float>(now - before).count(), 0.0f, 0.1f);
+            before = now;
+            // Pulled well down and not to a side; let go again before it counts once more.
+            const bool down = finger.y < -0.7f && std::abs(finger.x) < 0.5f;
+            if (down && !pulled) {
+                crouched = !crouched;
+                LOG_INFO(Core_Vr, "Right stick pulled down: {}", crouched ? "crouch" : "stand");
+            }
+            pulled = down || (pulled && finger.y < -0.4f);
+            const float target = crouched ? crouch_depth : 0.0f;
+            const float step = crouch_depth * elapsed / 0.33f;
+            drop = target > drop ? std::min(target, drop + step) : std::max(target, drop - step);
+            g_crouch_drop.store(drop, std::memory_order_relaxed);
+            look_y = 0.0f;
+        }
         // A stick pushed away from the player says +1 here, and 0 on a gamepad.
         const std::array<int, 6> axes{
             axis(steer.x),
             axis(-steer.y),
             gamepad_layout ? axis(finger.x) : 128,
-            gamepad_layout ? axis(-finger.y) : 128,
+            gamepad_layout ? axis(-look_y) : 128,
             trigger(left_trigger),
             trigger(right_trigger),
         };

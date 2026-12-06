@@ -258,7 +258,8 @@ Vec3 Runtime::PositionToTracker(const Vec3& host) const {
     const Vec3 seated = Rotate(Conjugate(seat_yaw), {host.x - seat_position.x,
                                                      host.y - seat_position.y,
                                                      host.z - seat_position.z});
-    return {seated.x + config.origin_offset.x, seated.y + config.origin_offset.y,
+    return {seated.x + config.origin_offset.x,
+            seated.y + config.origin_offset.y - g_crouch_drop.load(std::memory_order_relaxed),
             seated.z + config.origin_offset.z};
 }
 
