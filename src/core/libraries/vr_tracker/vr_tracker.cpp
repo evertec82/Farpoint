@@ -1850,6 +1850,85 @@ static void Install(u64 base) {
 }
 } // namespace ShadowFit
 
+// SHADPS4_FARPOINT_EITHER_EYE_CULL=1: the game decides which objects are in view for the left
+// eye and uses the answer for the right eye, so objects (and what they cast) are lost at the
+// right eye's outer edge on a headset that shows more toward the temple than toward the nose.
+// Here the one question "is this object's box inside the view's volume?", where the four
+// visibility workers ask it, is answered yes if the box is inside either eye's volume. The
+// views, their volumes, the projection and the shadow set-up are all left as the game has
+// them, and the right eye still takes the left eye's answer.
+//
+// Each worker calls the box test (0x1ad4b10) directly, once. Those four calls are pointed at
+// 14 unused bytes just before the first worker, which jump to the function below.
+namespace EitherEye {
+constexpr u64 BoxTestFn = 0x1ad4b10; // (volume, box centre, box half-size) -> inside?
+constexpr u64 Spare = 0x1031b12;     // 14 bytes of 0x90 between two functions
+constexpr std::array<u64, 4> CallSites{0x1031e26, 0x10321b2, 0x10324c1, 0x103277a};
+constexpr u64 VolumeInView = 0x9d0;
+constexpr u64 PassInView = 0x8c0; // 1 left eye, 2 right eye
+constexpr u64 ViewStride = 0x2570;
+using BoxTestFnT = u64(PS4_SYSV_ABI*)(u8* volume, const float* centre, const void* half_size);
+static BoxTestFnT g_box_test = nullptr;
+static std::atomic<u64> g_kept{0};
+
+static u64 PS4_SYSV_ABI BoxTestHook(u8* volume, const float* centre, const void* half_size) {
+    const u64 inside = g_box_test(volume, centre, half_size);
+    if ((inside & 0xff) != 0) {
+        return inside;
+    }
+    u8* const view = volume - VolumeInView;
+    if (Read<s32>(view + PassInView) != 1) {
+        return inside;
+    }
+    u8* const right = view + ViewStride;
+    if (Read<s32>(right + PassInView) != 2) {
+        return inside;
+    }
+    const u64 inside_right = g_box_test(right + VolumeInView, centre, half_size);
+    if ((inside_right & 0xff) != 0) {
+        const u64 kept = g_kept.fetch_add(1, std::memory_order_relaxed) + 1;
+        if (kept == 1 || (kept & 0xfffff) == 0) {
+            LOG_INFO(Lib_VrTracker,
+                     "Farpoint either eye: {} objects kept so far that only the right eye sees",
+                     kept);
+        }
+    }
+    return inside_right;
+}
+
+static void Install(u64 base) {
+    const char* value = std::getenv("SHADPS4_FARPOINT_EITHER_EYE_CULL");
+    if (value == nullptr || value[0] != '1') {
+        return;
+    }
+    u8* const spare = reinterpret_cast<u8*>(base + Spare);
+    bool as_expected = std::all_of(spare, spare + 14, [](u8 byte) { return byte == 0x90; });
+    for (const u64 site : CallSites) {
+        const u8* const call = reinterpret_cast<const u8*>(base + site);
+        // add rdi, 0x9d0 ; call <box test>
+        as_expected = as_expected && Read<u32>(call - 4) == 0x9d0 && call[0] == 0xe8 &&
+                      static_cast<s64>(site) + 5 + Read<s32>(call + 1) ==
+                          static_cast<s64>(BoxTestFn);
+    }
+    if (!as_expected) {
+        LOG_WARNING(Lib_VrTracker, "Farpoint either eye: the game's code is not as expected");
+        return;
+    }
+    g_box_test = reinterpret_cast<BoxTestFnT>(base + BoxTestFn);
+    // jmp [rip+0]; <address>
+    u8 stub[14]{0xff, 0x25, 0x00, 0x00, 0x00, 0x00};
+    const u64 hook = reinterpret_cast<u64>(&BoxTestHook);
+    std::memcpy(stub + 6, &hook, sizeof(hook));
+    std::memcpy(spare, stub, sizeof(stub));
+    for (const u64 site : CallSites) {
+        const s32 to_spare =
+            static_cast<s32>(static_cast<s64>(Spare) - static_cast<s64>(site) - 5);
+        std::memcpy(reinterpret_cast<u8*>(base + site) + 1, &to_spare, sizeof(to_spare));
+    }
+    LOG_INFO(Lib_VrTracker, "Farpoint either eye: installed");
+}
+} // namespace EitherEye
+
 static void Install() {
     static std::atomic<bool> done{false};
     if (done.exchange(true)) {
@@ -1866,6 +1945,7 @@ static void Install() {
     RightEye::Apply(base, true);
     WideCull::Install(base);
     ShadowFit::Install(base);
+    EitherEye::Install(base);
     if (Config().level == 0) {
         return;
     }
