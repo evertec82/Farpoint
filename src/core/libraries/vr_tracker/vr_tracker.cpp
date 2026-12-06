@@ -1929,6 +1929,169 @@ static void Install(u64 base) {
 }
 } // namespace EitherEye
 
+// Cutscene pacing log (on unless SHADPS4_FARPOINT_CUTSCENE_LOG=0). Farpoint's story scenes are
+// level sequences: a sequence actor placed in the level is ticked once a frame with the
+// frame's length, and its player moves the scene's position on by rate x that length. Here
+// that tick is watched. While a scene plays, a line a second says how the scene's own clock
+// and the real clock moved, so that it can be told whether the scene kept step, and how even
+// the frames were.
+namespace Cutscene {
+constexpr u64 TickSlot = 0x45b0188; // the sequence actor's tick in its table
+constexpr u64 TickFn = 0x16e5130;   // (actor, frame length in seconds)
+constexpr u64 AppDelta = 0x4749120; // the engine's frame length, a double
+using TickFnT = void(PS4_SYSV_ABI*)(u8* actor, float delta);
+using Clock = std::chrono::steady_clock;
+static TickFnT g_tick = nullptr;
+static u64 g_image = 0;
+
+struct Scene {
+    u8* player{};
+    bool playing{};
+    Clock::time_point started{};
+    Clock::time_point last_tick{};
+    Clock::time_point last_report{};
+    float start_position{};
+    // Since the scene started.
+    double story_total{};
+    double delta_total{};
+    u32 ticks_total{};
+    double worst_gap_total{};
+    u32 long_gaps_total{}; // frames more than 25 ms after the one before
+    // Since the last line.
+    double story{};
+    double delta{};
+    u32 ticks{};
+    double worst_gap{};
+    u32 long_gaps{};
+    double worst_delta{};
+    double worst_app_delta{};
+    u32 jumps{}; // position changes that are not rate x frame length (seeks, loops)
+};
+static std::array<Scene, 8> g_scenes;
+
+static Scene* Find(u8* player) {
+    Scene* spare = nullptr;
+    for (Scene& scene : g_scenes) {
+        if (scene.player == player) {
+            return &scene;
+        }
+        if (spare == nullptr && !scene.playing) {
+            spare = &scene;
+        }
+    }
+    if (spare != nullptr) {
+        *spare = Scene{};
+        spare->player = player;
+    }
+    return spare;
+}
+
+static double Seconds(Clock::duration time) {
+    return std::chrono::duration<double>(time).count();
+}
+
+static void Line(Scene& scene, Clock::time_point now, float position) {
+    const double wall = Seconds(now - scene.last_report);
+    LOG_INFO(Lib_VrTracker,
+             "Farpoint cutscene {:#x}: at {:.2f} s; in the last {:.2f} s real: scene moved {:.3f} s "
+             "over {} frames ({:.1f} a second), frame lengths given {:.3f} s (longest {:.1f} ms, "
+             "engine's longest {:.1f} ms); longest real gap between frames {:.1f} ms, {} over "
+             "25 ms, {} jumps",
+             reinterpret_cast<u64>(scene.player), position, wall, scene.story, scene.ticks,
+             wall > 0.0 ? scene.ticks / wall : 0.0, scene.delta, scene.worst_delta * 1000.0,
+             scene.worst_app_delta * 1000.0, scene.worst_gap * 1000.0, scene.long_gaps,
+             scene.jumps);
+    scene.last_report = now;
+    scene.story = scene.delta = scene.worst_gap = scene.worst_delta = scene.worst_app_delta = 0.0;
+    scene.ticks = scene.long_gaps = scene.jumps = 0;
+}
+
+static void PS4_SYSV_ABI TickHook(u8* actor, float delta) {
+    u8* const player = actor != nullptr ? Read<u8*>(actor + 0x3a8) : nullptr;
+    if (player == nullptr) {
+        g_tick(actor, delta);
+        return;
+    }
+    const bool was_playing = Read<u8>(player + 0x58) != 0;
+    const float before = Read<float>(player + 0x5c);
+    g_tick(actor, delta);
+    const bool playing = Read<u8>(player + 0x58) != 0;
+    if (!was_playing && !playing) {
+        return;
+    }
+    Scene* const scene = Find(player);
+    if (scene == nullptr) {
+        return;
+    }
+    const auto now = Clock::now();
+    const float after = Read<float>(player + 0x5c);
+    const float rate = Read<float>(player + 0x70);
+    if (!scene->playing) {
+        scene->playing = true;
+        scene->started = scene->last_tick = scene->last_report = now;
+        scene->start_position = before;
+        LOG_INFO(Lib_VrTracker,
+                 "Farpoint cutscene {:#x}: started (sequence {:#x}, from {:.2f} s of {:.2f} s, rate "
+                 "{:.2f})",
+                 reinterpret_cast<u64>(player), reinterpret_cast<u64>(Read<u8*>(player + 0x48)), before,
+                 Read<float>(player + 0x68) - Read<float>(player + 0x64), rate);
+    }
+    const double gap = Seconds(now - scene->last_tick);
+    scene->last_tick = now;
+    const double moved = static_cast<double>(after) - before;
+    const double app_delta = Read<double>(reinterpret_cast<const u8*>(g_image + AppDelta));
+    ++scene->ticks;
+    ++scene->ticks_total;
+    scene->delta += delta;
+    scene->delta_total += delta;
+    scene->worst_delta = std::max(scene->worst_delta, static_cast<double>(delta));
+    scene->worst_app_delta = std::max(scene->worst_app_delta, app_delta);
+    scene->worst_gap = std::max(scene->worst_gap, gap);
+    scene->worst_gap_total = std::max(scene->worst_gap_total, gap);
+    if (gap > 0.025) {
+        ++scene->long_gaps;
+        ++scene->long_gaps_total;
+    }
+    if (std::abs(moved - static_cast<double>(rate) * delta) > 0.002) {
+        ++scene->jumps;
+    } else {
+        scene->story += moved;
+        scene->story_total += moved;
+    }
+    if (!playing) {
+        Line(*scene, now, after);
+        const double wall = Seconds(now - scene->started);
+        LOG_INFO(Lib_VrTracker,
+                 "Farpoint cutscene {:#x}: ended at {:.2f} s. It played {:.2f} s of scene in {:.2f} "
+                 "s real ({:+.2f} s), over {} frames ({:.1f} a second); frame lengths given "
+                 "{:.2f} s; longest real gap {:.0f} ms, {} over 25 ms",
+                 reinterpret_cast<u64>(player), after, scene->story_total, wall, scene->story_total - wall,
+                 scene->ticks_total, wall > 0.0 ? scene->ticks_total / wall : 0.0,
+                 scene->delta_total, scene->worst_gap_total * 1000.0, scene->long_gaps_total);
+        scene->playing = false;
+        scene->player = nullptr;
+    } else if (Seconds(now - scene->last_report) >= 1.0) {
+        Line(*scene, now, after);
+    }
+}
+
+static void Install(u64 base) {
+    const char* value = std::getenv("SHADPS4_FARPOINT_CUTSCENE_LOG");
+    if (value != nullptr && value[0] == '0') {
+        return;
+    }
+    if (Read<u64>(reinterpret_cast<const u8*>(base + TickSlot)) != base + TickFn) {
+        LOG_WARNING(Lib_VrTracker, "Farpoint cutscene log: the tick entry is not as expected");
+        return;
+    }
+    g_image = base;
+    g_tick = reinterpret_cast<TickFnT>(base + TickFn);
+    void* const hook = reinterpret_cast<void*>(&TickHook);
+    std::memcpy(reinterpret_cast<void*>(base + TickSlot), &hook, sizeof(hook));
+    LOG_INFO(Lib_VrTracker, "Farpoint cutscene log: installed");
+}
+} // namespace Cutscene
+
 static void Install() {
     static std::atomic<bool> done{false};
     if (done.exchange(true)) {
@@ -1946,6 +2109,7 @@ static void Install() {
     WideCull::Install(base);
     ShadowFit::Install(base);
     EitherEye::Install(base);
+    Cutscene::Install(base);
     if (Config().level == 0) {
         return;
     }
