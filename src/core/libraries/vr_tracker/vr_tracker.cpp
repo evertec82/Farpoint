@@ -1504,6 +1504,68 @@ static void Again() {
 }
 } // namespace RightEye
 
+// SHADPS4_FARPOINT_WIDE_CULL=1: the game works out which objects are in view for the left eye
+// and uses the answer for the right eye, so a headset that shows more toward the temple than
+// toward the nose loses distant objects at the right eye's outer edge. Here the left eye's
+// volume for that test (and nothing else: not its picture, not the shadows' fit) is rebuilt
+// as wide to both sides as the wider side, each time the headset's late pose update has
+// rebuilt it and before the renderer uses it.
+namespace WideCull {
+constexpr u64 PreRenderSlot = 0x4739ed0; // the headset's view extension, before a view is drawn
+constexpr u64 PreRenderFn = 0x344eef0;
+constexpr u64 FrustumFn = 0x1ad4f20; // (volume, view-projection matrix, with near plane)
+using PreRenderFnT = void(PS4_SYSV_ABI*)(u8* self, void* commands, u8* view);
+using FrustumFnT = void(PS4_SYSV_ABI*)(u8* volume, const float* matrix, u32 near_plane);
+static PreRenderFnT g_pre_render = nullptr;
+static FrustumFnT g_frustum = nullptr;
+static float g_margin = 1.03f;
+
+static void PS4_SYSV_ABI PreRenderHook(u8* self, void* commands, u8* view) {
+    g_pre_render(self, commands, view);
+    if (view == nullptr || Read<s32>(view + 0x8c0) != 1) { // the left eye's view only
+        return;
+    }
+    // The eye's projection: x' = a x + b z, w = z. It shows from -(1 + b) / a to (1 - b) / a.
+    const float a = Read<float>(view + 0xc0);
+    const float b = Read<float>(view + 0xe0);
+    if (!(a > 0.2f && a < 5.0f) || !(b > -0.9f && b < 0.9f)) {
+        return;
+    }
+    const float widest = std::max((1.0f + b) / a, (1.0f - b) / a) * g_margin;
+    const float scale = (1.0f / widest) / a; // new a over old a; the new b is 0
+    const float shift = -b * scale;
+    alignas(16) float matrix[16];
+    std::memcpy(matrix, view + 0x1c0, sizeof(matrix));
+    for (int row = 0; row < 4; ++row) {
+        matrix[row * 4] = scale * matrix[row * 4] + shift * matrix[row * 4 + 3];
+    }
+    g_frustum(view + 0x9d0, matrix, 0);
+    static std::atomic<u32> logged{0};
+    if (logged.fetch_add(1, std::memory_order_relaxed) == 0) {
+        LOG_INFO(Lib_VrTracker,
+                 "Farpoint wide cull: the left eye's view is {:.3f} / {:.3f} (tangents, left and "
+                 "right); objects are now tested against {:.3f} to both sides",
+                 (1.0f + b) / a, (1.0f - b) / a, widest);
+    }
+}
+
+static void Install(u64 base) {
+    const char* value = std::getenv("SHADPS4_FARPOINT_WIDE_CULL");
+    if (value == nullptr || value[0] != '1') {
+        return;
+    }
+    if (Read<u64>(reinterpret_cast<const u8*>(base + PreRenderSlot)) != base + PreRenderFn) {
+        LOG_WARNING(Lib_VrTracker, "Farpoint wide cull: the view entry is not as expected");
+        return;
+    }
+    g_pre_render = reinterpret_cast<PreRenderFnT>(base + PreRenderFn);
+    g_frustum = reinterpret_cast<FrustumFnT>(base + FrustumFn);
+    void* const hook = reinterpret_cast<void*>(&PreRenderHook);
+    std::memcpy(reinterpret_cast<void*>(base + PreRenderSlot), &hook, sizeof(hook));
+    LOG_INFO(Lib_VrTracker, "Farpoint wide cull: installed");
+}
+} // namespace WideCull
+
 static void Install() {
     static std::atomic<bool> done{false};
     if (done.exchange(true)) {
@@ -1518,6 +1580,7 @@ static void Install() {
     }
     Cheats::Install(base);
     RightEye::Apply(base, true);
+    WideCull::Install(base);
     if (Config().level == 0) {
         return;
     }
