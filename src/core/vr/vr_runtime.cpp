@@ -864,6 +864,25 @@ Fov Runtime::TitleFov() {
         base.tan_out = base.tan_in = std::max(base.tan_out, base.tan_in);
         base.tan_top = base.tan_bottom = std::max(base.tan_top, base.tan_bottom);
     }
+    // SHADPS4_VR_FOV_INNER=<percent, 50 to 100>: each eye's view toward the nose is made at
+    // least this much of its view toward the temple, and up and down are left as the headset
+    // has them. (Some titles decide what to leave out from a view as wide to both sides as
+    // the mean of the two, and so leave out things near the outer edge. At 100 the eye's view
+    // is the same to both sides, as with SHADPS4_VR_FOV_SYMMETRIC, but only sideways.)
+    static const float inner_share = [] {
+        const char* value = std::getenv("SHADPS4_VR_FOV_INNER");
+        const float percent = value ? static_cast<float>(std::atof(value)) : 0.0f;
+        return percent >= 50.0f && percent <= 100.0f ? percent / 100.0f : 0.0f;
+    }();
+    if (inner_share > 0.0f && !config.fov_symmetric) {
+        const float before = base.tan_in;
+        base.tan_in = std::max(base.tan_in, base.tan_out * inner_share);
+        LOG_INFO(Core_Vr,
+                 "Each eye's view toward the nose is widened from {:.1f} to {:.1f} degrees "
+                 "({:.0f}% of its {:.1f} toward the temple)",
+                 Degrees(before), Degrees(base.tan_in), inner_share * 100.0f,
+                 Degrees(base.tan_out));
+    }
     const Fov fov{base.tan_out * scale, base.tan_in * scale, base.tan_top * scale,
                   base.tan_bottom * scale};
     {
