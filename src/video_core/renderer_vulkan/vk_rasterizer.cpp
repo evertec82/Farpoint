@@ -1616,7 +1616,16 @@ void Rasterizer::RegisterMemory(VAddr addr, u64 size) {
 }
 
 void Rasterizer::UnmapMemory(VAddr addr, u64 size) {
-    buffer_cache.InvalidateMemory(addr, size);
+    // SHADPS4_UNMAP_DOWNLOADS=1 restores copying GPU-written data back before an unmap.
+    static const bool download = [] {
+        const char* value = std::getenv("SHADPS4_UNMAP_DOWNLOADS");
+        return value != nullptr && value[0] == '1';
+    }();
+    if (download) {
+        buffer_cache.InvalidateMemory(addr, size);
+    } else {
+        buffer_cache.DiscardMemory(addr, size);
+    }
     texture_cache.UnmapMemory(addr, size);
     {
         std::scoped_lock lock{mapped_ranges_mutex};

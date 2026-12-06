@@ -112,6 +112,13 @@ void BufferCache::InvalidateMemory(VAddr device_addr, u64 size, bool assume_lock
     });
 }
 
+void BufferCache::DiscardMemory(VAddr device_addr, u64 size) {
+    // The range is being unmapped: nothing can read it again, so what the GPU wrote there
+    // need not be fetched. Fetching it waits for the GPU, which cost a frame or more each
+    // time a title released a large block (Farpoint returns 128 MiB pools in bursts).
+    memory_tracker->UnmarkRegionAsGpuModified(device_addr, size, true);
+}
+
 void BufferCache::ReadMemory(VAddr device_addr, u64 size, bool is_write, bool assume_locks) {
     const auto flush_request = [this, device_addr, size, is_write] {
         const u32 first_block = device_addr >> block_shift;
