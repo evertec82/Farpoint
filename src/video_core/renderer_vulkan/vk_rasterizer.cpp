@@ -1615,6 +1615,9 @@ void Rasterizer::FillBuffer(VAddr address, u32 num_bytes, u32 value, bool is_gds
     ASSERT_MSG(address % 4 == 0 && num_bytes % 4 == 0,
                "FillBuffer address and size must be a multiple of 4 bytes");
     if (!is_gds) {
+        if (num_bytes >= 4096) {
+            VideoCore::NoteGpuCopy(address, 0, num_bytes, 32);
+        }
         texture_cache.ClearMeta(address);
         if (!buffer_cache.IsRegionGpuModified(address, num_bytes)) {
             u32* buffer = std::bit_cast<u32*>(address);
@@ -1632,6 +1635,13 @@ void Rasterizer::FillBuffer(VAddr address, u32 num_bytes, u32 value, bool is_gds
 }
 
 void Rasterizer::CopyBuffer(VAddr dst, VAddr src, u32 num_bytes, bool dst_gds, bool src_gds) {
+    if (!dst_gds && !src_gds && num_bytes >= 4096) {
+        const u32 detail =
+            (buffer_cache.IsRegionGpuModified(src, num_bytes) ? 2u : 0u) |
+            (buffer_cache.IsRegionGpuModified(dst, num_bytes) ? 4u : 0u) |
+            (texture_cache.FindImageFromRange(src, num_bytes) ? 8u : 0u);
+        VideoCore::NoteGpuCopy(dst, src, num_bytes, detail | ((detail & 14u) != 0 ? 1u : 0u));
+    }
     if (!dst_gds && !buffer_cache.IsRegionGpuModified(dst, num_bytes)) {
         if (!src_gds && !buffer_cache.IsRegionGpuModified(src, num_bytes) &&
             !texture_cache.FindImageFromRange(src, num_bytes)) {
@@ -1715,6 +1725,7 @@ void Rasterizer::RegisterMemory(VAddr addr, u64 size) {
 }
 
 void Rasterizer::UnmapMemory(VAddr addr, u64 size) {
+    VideoCore::NoteGpuCopy(addr, 0, size, 16);
     // SHADPS4_UNMAP_DOWNLOADS=1 restores copying GPU-written data back before an unmap.
     static const bool download = [] {
         const char* value = std::getenv("SHADPS4_UNMAP_DOWNLOADS");

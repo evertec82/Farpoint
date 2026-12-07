@@ -34,6 +34,10 @@ namespace VideoCore {
 class BufferCache;
 class PageManager;
 
+/// Notes a GPU-side memory copy, or an unmap, fill or copy-back of a range, for the texture
+/// capture's list.
+void NoteGpuCopy(VAddr dst, VAddr src, u64 bytes, u32 detail);
+
 class TextureCache {
     static constexpr s64 DEFAULT_PRESSURE_GC_MEMORY = 1_GB + 512_MB;
     static constexpr s64 DEFAULT_CRITICAL_GC_MEMORY = 3_GB;

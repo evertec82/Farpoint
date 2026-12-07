@@ -174,6 +174,9 @@ void BufferCache::DownloadMemory(const Buffer* arena, VAddr device_addr, u64 siz
     }
     const auto download = staging_pool.Request(total_size_bytes, VideoCore::MemoryType::HostCached);
     for (auto& copy : copies) {
+        if (copy.size >= 4096) {
+            NoteGpuCopy(arena_base + copy.srcOffset, device_addr, copy.size, 64);
+        }
         copy.dstOffset += download.offset;
     }
     static const bool timing = std::getenv("SHADPS4_GPU_WAIT_TIMING") != nullptr;

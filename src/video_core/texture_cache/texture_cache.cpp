@@ -3,6 +3,8 @@
 
 #include <atomic>
 #include <limits>
+#include <mutex>
+#include <vector>
 #include <cstdlib>
 #include <set>
 #include <string_view>
@@ -49,7 +51,37 @@ static constexpr u32 MAX_IMAGES = std::numeric_limits<u16>::max();
 static constexpr u32 MAX_IMAGE_VIEWS = std::numeric_limits<u16>::max();
 static constexpr u32 MAX_SAMPLERS = std::numeric_limits<u16>::max();
 
-static void CaptureSampledTexture(const Image& image, const ImageViewInfo& view) {
+namespace {
+// The GPU-side memory copies the title asks for (Farpoint moves a texture's smaller levels to
+// its replacement this way), kept so that a texture capture can list the recent ones.
+struct GpuCopyNote {
+    u64 ms;
+    VAddr dst;
+    VAddr src;
+    u64 bytes;
+    u32 detail;
+};
+std::mutex g_gpu_copy_mutex;
+std::vector<GpuCopyNote> g_gpu_copies;
+size_t g_gpu_copy_next = 0;
+constexpr size_t MaxGpuCopies = 1 << 18;
+} // namespace
+
+void NoteGpuCopy(VAddr dst, VAddr src, u64 bytes, u32 detail) {
+#ifdef _WIN32
+    const GpuCopyNote note{GetTickCount64(), dst, src, bytes, detail};
+    std::scoped_lock lock{g_gpu_copy_mutex};
+    if (g_gpu_copies.size() < MaxGpuCopies) {
+        g_gpu_copies.push_back(note);
+    } else {
+        g_gpu_copies[g_gpu_copy_next] = note;
+        g_gpu_copy_next = (g_gpu_copy_next + 1) % MaxGpuCopies;
+    }
+#endif
+}
+
+static void CaptureSampledTexture(const Image& image, const ImageViewInfo& view,
+                                  BufferCache& buffer_cache) {
 #ifdef _WIN32
     // Asked for with Ctrl+Shift+X in Farpoint, or (with SHADPS4_TEXTURE_SOURCE_CAPTURE set) by
     // creating the file user/capture-texture-sources. For two seconds every texture with
@@ -84,6 +116,18 @@ static void CaptureSampledTexture(const Image& image, const ImageViewInfo& view)
         total_bytes = 0;
         deadline = now + std::chrono::seconds(2);
         LOG_INFO(Render_Vulkan, "Texture source capture: {}", directory.string());
+        // Oldest first. Copies: detail bit 0 = copied on the GPU side (else in memory), bit 1 =
+        // the source was GPU-written, bit 2 = the destination was, bit 3 = a texture sits at
+        // the source. Other events: 16 = range unmapped, 32 = range filled, 64 = GPU-written
+        // data of a range copied back to memory.
+        std::scoped_lock lock{g_gpu_copy_mutex};
+        std::ofstream copies(directory / "gpu-copies.txt");
+        copies << fmt::format("now={} count={}\n", GetTickCount64(), g_gpu_copies.size());
+        for (size_t i = 0; i < g_gpu_copies.size(); ++i) {
+            const auto& note = g_gpu_copies[(g_gpu_copy_next + i) % g_gpu_copies.size()];
+            copies << fmt::format("{} dst={:x} src={:x} bytes={} detail={}\n", note.ms, note.dst,
+                                  note.src, note.bytes, note.detail);
+        }
     }
     const auto& info = image.info;
     if (now >= deadline || seen.size() >= 1024 || info.guest_size == 0 ||
@@ -95,6 +139,20 @@ static void CaptureSampledTexture(const Image& image, const ImageViewInfo& view)
                                      static_cast<u32>(info.pixel_format));
     if (total_bytes + info.guest_size > 1536_MB || !seen.insert(key).second) {
         return;
+    }
+    // Where the GPU side holds newer data than memory (a GPU copy landed there), an upload
+    // reads that instead: bring it to memory first, so that the file shows what an upload sees.
+    u32 gpu_written_mips = 0;
+    for (u32 m = 0; m < info.resources.levels; ++m) {
+        const auto& mip = info.mips_layout[m];
+        if (mip.size != 0 &&
+            buffer_cache.IsRegionGpuModified(info.guest_address + mip.offset, mip.size)) {
+            gpu_written_mips |= 1u << m;
+        }
+    }
+    const bool gpu_written = buffer_cache.IsRegionGpuModified(info.guest_address, info.guest_size);
+    if (gpu_written) {
+        buffer_cache.ReadMemory(info.guest_address, info.guest_size, false, true);
     }
     // The same read an upload makes: pages the title has not mapped come back as zeros.
     std::vector<u8> bytes(info.guest_size);
@@ -113,9 +171,11 @@ static void CaptureSampledTexture(const Image& image, const ImageViewInfo& view)
         static_cast<u32>(info.tile_mode), info.bank_swizzle, info.alt_tile,
         u32(info.props.is_block), u32(info.props.is_tiled), info.micro_tiled_mips,
         static_cast<u32>(image.flags), info.guest_size);
-    meta << fmt::format("view base_level={} levels={} base_layer={} layers={} min_lod={}\n",
+    meta << fmt::format("view base_level={} levels={} base_layer={} layers={} min_lod={} "
+                        "gpu_written={} gpu_written_mips={:#x}\n",
                         view.range.base.level, view.range.extent.levels, view.range.base.layer,
-                        view.range.extent.layers, view.min_lod);
+                        view.range.extent.layers, view.min_lod, u32(gpu_written),
+                        gpu_written_mips);
     for (u32 m = 0; m < info.resources.levels; ++m) {
         const auto& mip = info.mips_layout[m];
         meta << fmt::format("mip={} offset={} size={} pitch={} height={}\n", m, mip.offset,
@@ -974,7 +1034,7 @@ ImageView& TextureCache::FindTexture(ImageId image_id, const ImageDesc& desc) {
         }
     }
     UpdateImage(image_id);
-    CaptureSampledTexture(image, desc.view_info);
+    CaptureSampledTexture(image, desc.view_info, buffer_cache);
     return image.FindView(desc.view_info);
 }
 
