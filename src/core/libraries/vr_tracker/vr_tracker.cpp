@@ -1445,6 +1445,11 @@ static void Parse() {
         }
         Held& held = g_held[g_count++];
         held.name = item.substr(0, equals);
+        // A leading '-' : known to the keys, but left at the game's own value until switched.
+        if (held.name.front() == '-') {
+            held.name.erase(0, 1);
+            held.on = false;
+        }
         const std::string value = item.substr(equals + 1);
         held.is_float = value.find('.') != std::string::npos;
         held.f = static_cast<float>(std::atof(value.c_str()));
