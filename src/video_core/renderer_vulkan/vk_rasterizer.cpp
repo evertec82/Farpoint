@@ -4,11 +4,15 @@
 #include <algorithm>
 #include <chrono>
 #include <cmath>
+#include <atomic>
 #include <cstdlib>
+#include <fstream>
+#include <string>
 #include <unordered_map>
 #include <vector>
 #include "common/debug.h"
 #include "common/farpoint_probe.h"
+#include "common/path_util.h"
 #include "core/debug_state.h"
 #include "core/emulator_settings.h"
 #include "core/memory.h"
@@ -150,6 +154,17 @@ void Rasterizer::PrepareRenderState(const GraphicsPipeline* pipeline) {
     }
 }
 
+} // namespace Vulkan
+
+namespace Common {
+// Switches Farpoint's keys can flip while it runs (see vr_tracker.cpp).
+std::atomic<int> g_partial_stencil_clears{-1}; // -1: not read yet; 1 on; 0 off (Ctrl+Shift+P)
+std::atomic<bool> g_relax_depth_equal{false};   // Ctrl+Shift+E
+std::atomic<u32> g_frame_capture_requests{0};   // Ctrl+Shift+C
+} // namespace Common
+
+namespace Vulkan {
+
 // A stencil clear that covers part of the target only (Farpoint: an effect missing from one
 // eye). The title draws both eyes into one wide target and clears the stencil buffer for one
 // eye at a time: a clearing draw (DB_RENDER_CONTROL.STENCIL_CLEAR_ENABLE) limited to that eye's
@@ -168,13 +183,15 @@ static u64 g_stencil_clears_partial = 0;
 static vk::Rect2D g_last_partial_clear{};
 
 static bool PartialStencilClearsEnabled() {
-    static const bool enabled = [] {
+    int mode = Common::g_partial_stencil_clears.load(std::memory_order_relaxed);
+    if (mode < 0) {
         const char* value = std::getenv("SHADPS4_PARTIAL_STENCIL_CLEAR");
-        const bool on = value == nullptr || value[0] != '0';
-        LOG_INFO(Render_Vulkan, "Stencil clears limited to the clearing draw's rectangle: {}", on);
-        return on;
-    }();
-    return enabled;
+        mode = value == nullptr || value[0] != '0' ? 1 : 0;
+        Common::g_partial_stencil_clears.store(mode, std::memory_order_relaxed);
+        LOG_INFO(Render_Vulkan, "Stencil clears limited to the clearing draw's rectangle: {}",
+                 mode != 0);
+    }
+    return mode != 0;
 }
 
 /// Where a draw's pixels can land: its scissors and its first viewport, within the target.
@@ -232,6 +249,74 @@ static void ApplyPartialStencilClear(vk::CommandBuffer cmdbuf) {
     };
     const vk::ClearRect clear_rect = {.rect = rect, .baseArrayLayer = 0, .layerCount = 1};
     cmdbuf.clearAttachments(attachment, clear_rect);
+}
+
+// Diagnostic: a list of every draw the title makes for about three frames, written to a file
+// in the log folder when asked for (Farpoint: Ctrl+Shift+C). One line a draw: the shaders, the
+// targets, where it lands, and the depth, stencil, blend and cull state it is drawn with, so
+// that two moments can be compared.
+static void FrameCapture(const AmdGpu::Regs& regs, const GraphicsPipeline* pipeline, u32 vertices,
+                         bool indexed) {
+    using Clock = std::chrono::steady_clock;
+    static bool active = false; // GPU thread only
+    static u32 done = 0;
+    static Clock::time_point start{};
+    static std::vector<std::string> lines;
+    if (!active) {
+        if (Common::g_frame_capture_requests.load(std::memory_order_relaxed) == done) {
+            return;
+        }
+        active = true;
+        start = Clock::now();
+        lines.clear();
+        lines.reserve(20000);
+    }
+    const auto now = Clock::now();
+    const auto stages = pipeline->GetStages();
+    const Shader::Info* vs = stages[u32(Shader::SwStage::Vertex)];
+    const Shader::Info* fs = stages[u32(Shader::SwStage::Fragment)];
+    const auto& target = regs.color_buffers[0];
+    const auto& depth = regs.depth_control;
+    const auto& ops = regs.stencil_control;
+    const auto& ref = regs.stencil_ref_front;
+    const vk::Rect2D rect =
+        DrawRect(regs, target.Address() != 0 ? target.Pitch() : 16384,
+                 target.Address() != 0 ? target.Height() : 16384);
+    lines.push_back(fmt::format(
+        "{:7} vs {:016x} fs {:016x} n {:6} {} | rt {:#x} {}x{} mask {:#x} | z {:#x} s {:#x} | "
+        "at {},{} {}x{} | depth {} write {} func {} bounds {} bias {} clear {} | stencil {} func {} "
+        "ref {:#x} opval {:#x} mask {:#x} wmask {:#x} fail {} zpass {} zfail {} back {} clear {} | "
+        "blend {} src {} dst {} | cull f{} b{} | mode {}",
+        std::chrono::duration_cast<std::chrono::microseconds>(now - start).count(),
+        vs ? vs->pgm_hash : 0, fs ? fs->pgm_hash : 0, vertices, indexed ? "idx" : "seq",
+        target.Address(), target.Address() != 0 ? target.Pitch() : 0,
+        target.Address() != 0 ? target.Height() : 0, regs.color_target_mask.raw,
+        regs.depth_buffer.DepthAddress(), regs.depth_buffer.StencilAddress(), rect.offset.x,
+        rect.offset.y, rect.extent.width, rect.extent.height, u32(depth.depth_enable),
+        u32(depth.depth_write_enable), u32(depth.depth_func), u32(depth.depth_bounds_enable),
+        u32(regs.polygon_control.NeedsBias()), u32(regs.depth_render_control.depth_clear_enable),
+        u32(depth.stencil_enable), u32(depth.stencil_ref_func), u32(ref.stencil_test_val),
+        u32(ref.stencil_op_val), u32(ref.stencil_mask), u32(ref.stencil_write_mask),
+        u32(ops.stencil_fail_front), u32(ops.stencil_zpass_front), u32(ops.stencil_zfail_front),
+        u32(depth.backface_enable), u32(regs.depth_render_control.stencil_clear_enable),
+        u32(regs.blend_control[0].enable), u32(regs.blend_control[0].color_src_factor),
+        u32(regs.blend_control[0].color_dst_factor), u32(regs.polygon_control.cull_front),
+        u32(regs.polygon_control.cull_back), u32(regs.color_control.mode)));
+    if (now - start < std::chrono::milliseconds{45} && lines.size() < 60000) {
+        return;
+    }
+    active = false;
+    ++done;
+    const auto path = Common::FS::GetUserPath(Common::FS::PathType::LogDir) /
+                      fmt::format("farpoint-capture-{}.txt", done);
+    std::ofstream file{path, std::ios::trunc};
+    file << "# " << lines.size() << " draws in 45 ms. Compare functions: 0 never 1 less 2 equal "
+            "3 less-equal 4 greater 5 not-equal 6 greater-equal 7 always. Times in microseconds.\n";
+    for (const std::string& line : lines) {
+        file << line << '\n';
+    }
+    LOG_INFO(Render_Vulkan, "Frame capture {} written: {} draws", done, lines.size());
+    lines.clear();
 }
 
 // Diagnostic (Farpoint: an effect seen in one eye only). The title draws both eyes into one
@@ -466,6 +551,8 @@ void Rasterizer::Draw(bool is_indexed, u32 index_offset) {
         return;
     }
     EyeCensus(regs, pipeline, regs.num_indices * regs.num_instances.NumInstances());
+    FrameCapture(regs, pipeline, regs.num_indices * regs.num_instances.NumInstances(),
+                 is_indexed);
 
     PrepareRenderState(pipeline);
     if (!BindResources(pipeline)) {
@@ -527,6 +614,7 @@ void Rasterizer::DrawIndirect(bool is_indexed, VAddr arg_address, u32 offset, u3
         return;
     }
     EyeCensus(liverpool->regs, pipeline, 0);
+    FrameCapture(liverpool->regs, pipeline, 0, false);
 
     PrepareRenderState(pipeline);
     if (!BindResources(pipeline)) {
@@ -1785,7 +1873,25 @@ void Rasterizer::UpdateDepthStencilState() const {
     if (depth_test_enabled) {
         dynamic_state.SetDepthWriteEnabled(regs.depth_control.depth_write_enable &&
                                            !regs.depth_render_control.depth_clear_enable);
-        dynamic_state.SetDepthCompareOp(LiverpoolToVK::CompareOp(regs.depth_control.depth_func));
+        // Test switch (Farpoint: Ctrl+Shift+E): a draw that must match the depth already
+        // there exactly ("equal", as a colour pass after a depth-only pass does) is let through
+        // if it is as near or nearer, by the direction the last depth-writing draw compared in.
+        // Shows whether pixels are lost to the two passes computing slightly different depths.
+        static AmdGpu::CompareFunc writing_func = AmdGpu::CompareFunc::GreaterEqual;
+        AmdGpu::CompareFunc func = regs.depth_control.depth_func;
+        if (regs.depth_control.depth_write_enable &&
+            (func == AmdGpu::CompareFunc::Less || func == AmdGpu::CompareFunc::LessEqual ||
+             func == AmdGpu::CompareFunc::Greater || func == AmdGpu::CompareFunc::GreaterEqual)) {
+            writing_func = func;
+        }
+        if (func == AmdGpu::CompareFunc::Equal &&
+            Common::g_relax_depth_equal.load(std::memory_order_relaxed)) {
+            func = writing_func == AmdGpu::CompareFunc::Less ||
+                           writing_func == AmdGpu::CompareFunc::LessEqual
+                       ? AmdGpu::CompareFunc::LessEqual
+                       : AmdGpu::CompareFunc::GreaterEqual;
+        }
+        dynamic_state.SetDepthCompareOp(LiverpoolToVK::CompareOp(func));
     }
 
     const auto depth_bounds_test_enabled = regs.depth_control.depth_bounds_enable;

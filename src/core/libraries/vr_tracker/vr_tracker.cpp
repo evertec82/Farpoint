@@ -381,6 +381,10 @@ s32 PS4_SYSV_ABI sceVrTrackerGetPlayAreaWarningInfo(OrbisVrTrackerPlayAreaWarnin
 // before anything is changed.
 namespace Common {
 extern std::atomic<int> g_cmask_fill; // video_core/buffer_cache/buffer_cache.cpp
+// video_core/renderer_vulkan/vk_rasterizer.cpp
+extern std::atomic<int> g_partial_stencil_clears;
+extern std::atomic<bool> g_relax_depth_equal;
+extern std::atomic<u32> g_frame_capture_requests;
 } // namespace Common
 
 namespace FarpointLeftHand {
@@ -1614,6 +1618,41 @@ static void Keys(u64 base) {
             Sound(now_on);
         }
         m_was_down = m_down;
+    }
+    // Ctrl+Shift+P: stencil clears limited to the clearing draw's rectangle (the fix for the
+    // one-eyed ground glow) or over the whole target as before it.
+    // Ctrl+Shift+E: "equal" depth tests let through as "as near or nearer".
+    // Ctrl+Shift+C: write a list of the next three frames' draws to the log folder.
+    {
+        static bool p_was_down = false;
+        static bool e_was_down = false;
+        static bool c_was_down = false;
+        const bool p_down = chord && (GetAsyncKeyState('P') & 0x8000) != 0;
+        const bool e_down = chord && (GetAsyncKeyState('E') & 0x8000) != 0;
+        const bool c_down = chord && (GetAsyncKeyState('C') & 0x8000) != 0;
+        if (p_down && !p_was_down) {
+            const bool now_on = Common::g_partial_stencil_clears.load(std::memory_order_relaxed) == 0;
+            Common::g_partial_stencil_clears.store(now_on ? 1 : 0, std::memory_order_relaxed);
+            LOG_INFO(Lib_VrTracker, "Farpoint: stencil clears now {}",
+                     now_on ? "limited to the draw's rectangle" : "over the whole target");
+            Sound(now_on);
+        }
+        if (e_down && !e_was_down) {
+            const bool now_on = !Common::g_relax_depth_equal.load(std::memory_order_relaxed);
+            Common::g_relax_depth_equal.store(now_on, std::memory_order_relaxed);
+            LOG_INFO(Lib_VrTracker, "Farpoint: equal depth tests now {}",
+                     now_on ? "let through when as near or nearer" : "exact");
+            Sound(now_on);
+        }
+        if (c_down && !c_was_down) {
+            const u32 number =
+                Common::g_frame_capture_requests.fetch_add(1, std::memory_order_relaxed) + 1;
+            LOG_INFO(Lib_VrTracker, "Farpoint: frame capture {} asked for", number);
+            Sound(true);
+        }
+        p_was_down = p_down;
+        e_was_down = e_down;
+        c_was_down = c_down;
     }
     if (g_count == 0) {
         return;
