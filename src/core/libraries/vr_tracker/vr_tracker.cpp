@@ -386,7 +386,7 @@ extern std::atomic<int> g_partial_stencil_clears;
 extern std::atomic<bool> g_relax_depth_equal;
 extern std::atomic<u32> g_frame_capture_requests;
 extern std::atomic<u32> g_skip_draws;
-extern std::atomic<bool> g_full_size_textures; // video_core/texture_cache/texture_cache.cpp
+extern std::atomic<int> g_full_size_textures; // video_core/texture_cache/texture_cache.cpp
 extern std::atomic<u32> g_texture_capture_requests;
 extern std::atomic<u32> g_texture_refresh_requests;
 } // namespace Common
@@ -1683,12 +1683,23 @@ static void Keys(u64 base) {
             Sound(now_on);
         }
         if (l_down && !l_was_down) {
-            const bool now_on = !Common::g_full_size_textures.load(std::memory_order_relaxed);
-            Common::g_full_size_textures.store(now_on, std::memory_order_relaxed);
+            const bool now_on = Common::g_full_size_textures.load(std::memory_order_relaxed) != 1;
+            Common::g_full_size_textures.store(now_on ? 1 : 0, std::memory_order_relaxed);
             LOG_INFO(Lib_VrTracker, "Farpoint: textures now read {}",
                      now_on ? "at their largest copy only" : "as the title asks");
             Sound(now_on);
         }
+        // Ctrl+Shift+B: the samplers' level bias dropped, the range of levels left alone.
+        static bool b_was_down = false;
+        const bool b_down = chord && (GetAsyncKeyState('B') & 0x8000) != 0;
+        if (b_down && !b_was_down) {
+            const bool now_on = Common::g_full_size_textures.load(std::memory_order_relaxed) != 2;
+            Common::g_full_size_textures.store(now_on ? 2 : 0, std::memory_order_relaxed);
+            LOG_INFO(Lib_VrTracker, "Farpoint: texture level bias now {}",
+                     now_on ? "dropped" : "as the title asks");
+            Sound(now_on);
+        }
+        b_was_down = b_down;
         d_was_down = d_down;
         t_was_down = t_down;
         l_was_down = l_down;

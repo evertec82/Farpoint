@@ -38,7 +38,7 @@
 namespace Common {
 // Farpoint, Ctrl+Shift+L: textures read at their largest copy only, to tell whether a fault
 // lives in the smaller copies a texture carries for distance.
-std::atomic<bool> g_full_size_textures{false};
+std::atomic<int> g_full_size_textures{0}; // 0 off; 1 largest copy only; 2 no bias only
 // Ctrl+Shift+X: write out the textures the next two seconds of draws read.
 std::atomic<u32> g_texture_capture_requests{0};
 // Ctrl+Shift+U: every texture is read again from the title's memory the next time it is used.
@@ -80,8 +80,9 @@ void NoteGpuCopy(VAddr dst, VAddr src, u64 bytes, u32 detail) {
 #endif
 }
 
-static void CaptureSampledTexture(const Image& image, const ImageViewInfo& view,
-                                  BufferCache& buffer_cache) {
+/// Returns where the texture was written (without extension), or nothing when it was not.
+static std::filesystem::path CaptureSampledTexture(const Image& image, const ImageViewInfo& view,
+                                                   BufferCache& buffer_cache) {
 #ifdef _WIN32
     // Asked for with Ctrl+Shift+X in Farpoint, or (with SHADPS4_TEXTURE_SOURCE_CAPTURE set) by
     // creating the file user/capture-texture-sources. For two seconds every texture with
@@ -110,7 +111,7 @@ static void CaptureSampledTexture(const Image& image, const ImageViewInfo& view,
         if (ec) {
             LOG_WARNING(Render_Vulkan, "Texture source capture: cannot make {}",
                         directory.string());
-            return;
+            return {};
         }
         seen.clear();
         total_bytes = 0;
@@ -131,14 +132,13 @@ static void CaptureSampledTexture(const Image& image, const ImageViewInfo& view,
     }
     const auto& info = image.info;
     if (now >= deadline || seen.size() >= 1024 || info.guest_size == 0 ||
-        info.guest_size > 96_MB || info.resources.levels < 2 ||
-        True(image.flags & ImageFlagBits::GpuModified)) {
-        return;
+        info.guest_size > 96_MB || info.resources.levels < 2) {
+        return {};
     }
     const auto key = std::make_tuple(info.guest_address, info.guest_size,
                                      static_cast<u32>(info.pixel_format));
-    if (total_bytes + info.guest_size > 1536_MB || !seen.insert(key).second) {
-        return;
+    if (total_bytes + 2 * u64(info.guest_size) > 3072_MB || !seen.insert(key).second) {
+        return {};
     }
     // Where the GPU side holds newer data than memory (a GPU copy landed there), an upload
     // reads that instead: bring it to memory first, so that the file shows what an upload sees.
@@ -157,7 +157,7 @@ static void CaptureSampledTexture(const Image& image, const ImageViewInfo& view,
     // The same read an upload makes: pages the title has not mapped come back as zeros.
     std::vector<u8> bytes(info.guest_size);
     Core::Memory::Instance()->CopySparseMemory(info.guest_address, bytes.data(), bytes.size());
-    total_bytes += bytes.size();
+    total_bytes += 2 * bytes.size();
     const auto stem =
         fmt::format("{:x}_{}", info.guest_address, static_cast<u32>(info.pixel_format));
     std::ofstream data(directory / (stem + ".bin"), std::ios::binary);
@@ -185,6 +185,9 @@ static void CaptureSampledTexture(const Image& image, const ImageViewInfo& view,
         LOG_INFO(Render_Vulkan, "Texture source capture: 1024 textures reached, {} MiB",
                  total_bytes >> 20);
     }
+    return directory / stem;
+#else
+    return {};
 #endif
 }
 
@@ -1034,7 +1037,54 @@ ImageView& TextureCache::FindTexture(ImageId image_id, const ImageDesc& desc) {
         }
     }
     UpdateImage(image_id);
-    CaptureSampledTexture(image, desc.view_info, buffer_cache);
+    if (const auto capture = CaptureSampledTexture(image, desc.view_info, buffer_cache);
+        !capture.empty() && image.info.num_samples == 1 && !image.info.props.is_depth &&
+        !image.info.props.is_volume) {
+        // The same texture as the graphics card holds it, level by level, rows packed.
+        const auto& info = image.info;
+        const u32 layers = info.resources.layers;
+        SmallVector<vk::BufferImageCopy, 16> copies;
+        std::string layout;
+        u64 total = 0;
+        for (u32 m = 0; m < info.resources.levels; ++m) {
+            const u32 width = std::max(info.size.width >> m, 1u);
+            const u32 height = std::max(info.size.height >> m, 1u);
+            const u64 across = info.props.is_block ? (width + 3) / 4 : width;
+            const u64 down = info.props.is_block ? (height + 3) / 4 : height;
+            const u64 bytes = across * down * (info.num_bits / 8) * layers;
+            copies.push_back({
+                .bufferOffset = total,
+                .bufferRowLength = 0,
+                .bufferImageHeight = 0,
+                .imageSubresource{
+                    .aspectMask = vk::ImageAspectFlagBits::eColor,
+                    .mipLevel = m,
+                    .baseArrayLayer = 0,
+                    .layerCount = layers,
+                },
+                .imageOffset = {0, 0, 0},
+                .imageExtent = {width, height, 1},
+            });
+            layout += fmt::format("gpu_mip={} offset={} size={}\n", m, total, bytes);
+            total += (bytes + 15) & ~15ull;
+        }
+        const auto download =
+            runtime.GetStagingPool().Request(total, MemoryType::HostCached, 16, false);
+        for (auto& copy : copies) {
+            copy.bufferOffset += download.offset;
+        }
+        runtime.DownloadImage(&image, download.buffer, copies);
+        scheduler.Finish();
+        download.Invalidate();
+        auto gpu_path = capture;
+        gpu_path += ".gpu.bin";
+        std::ofstream gpu(gpu_path, std::ios::binary);
+        gpu.write(reinterpret_cast<const char*>(download.mapped), total);
+        auto meta_path = capture;
+        meta_path += ".txt";
+        std::ofstream meta(meta_path, std::ios::app);
+        meta << layout;
+    }
     return image.FindView(desc.view_info);
 }
 
@@ -1195,9 +1245,9 @@ vk::Sampler TextureCache::GetSampler(const AmdGpu::Sampler& sharp,
                                      AmdGpu::BorderColorBuffer border_color_base,
                                      const bool is_depth) {
     // Compare and plain uses of one S# need separate samplers.
-    const bool full_size_only = Common::g_full_size_textures.load(std::memory_order_relaxed);
+    const int full_size_only = Common::g_full_size_textures.load(std::memory_order_relaxed);
     const u64 hash = HashCombine(XXH3_64bits(&sharp, sizeof(sharp)),
-                                 u64(is_depth) | (full_size_only ? 2ull : 0ull));
+                                 u64(is_depth) | (u64(full_size_only) << 1));
     const auto [it, new_sampler] = samplers.try_emplace(hash);
     if (new_sampler) {
         it->second =
