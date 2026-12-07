@@ -5,6 +5,7 @@
 #include <chrono>
 #include <cmath>
 #include <atomic>
+#include <bit>
 #include <cstdlib>
 #include <fstream>
 #include <string>
@@ -32,6 +33,86 @@
 #include "video_core/texture_cache/texture_cache.h"
 
 namespace Vulkan {
+
+// Diagnostic (Farpoint: the green world). A sky-light cube (RGBA16F, 128 a side, 8 levels) was
+// caught with the green channel of its smaller levels at 10000 (the most its filter lets
+// through) wherever the sky capture is empty, while red and blue are near 0. To see how such a
+// cube gets its levels, GPU work that writes into a layered image with levels, or into a small
+// square RGBA16F target, is listed in the log with what that work reads. A target address and
+// shader pair is listed the first time it is seen and again after 120 s, at most 12000 lines.
+// SHADPS4_PROBE_WATCH=0 turns it off.
+namespace ProbeWatch {
+using Clock = std::chrono::steady_clock;
+struct Sampled {
+    VAddr image_address;
+    VAddr address;
+    vk::Format format;
+    u32 width;
+    u32 base_level;
+    u32 levels;
+    u32 base_layer;
+    u32 layers;
+    u32 image_levels;
+    u32 image_layers;
+    bool storage;
+    bool watched;
+};
+static std::vector<Sampled> g_sampled; // GPU thread only, for the draw or dispatch being bound
+static std::unordered_map<u64, Clock::time_point> g_seen;
+static u32 g_lines = 0;
+static const Clock::time_point g_start = Clock::now();
+
+static bool Enabled() {
+    static const bool on = [] {
+        const char* value = std::getenv("SHADPS4_PROBE_WATCH");
+        return value == nullptr || value[0] != '0';
+    }();
+    return on;
+}
+
+static bool Watched(const VideoCore::Image& image, u32 width, u32 height) {
+    return (image.info.resources.layers >= 6 && image.info.resources.levels > 1) ||
+           (image.info.pixel_format == vk::Format::eR16G16B16A16Sfloat && width == height &&
+            width <= 512);
+}
+
+static bool Take(u64 key) {
+    if (g_lines >= 12000) {
+        return false;
+    }
+    const auto now = Clock::now();
+    auto [it, inserted] = g_seen.try_emplace(key, now);
+    if (!inserted) {
+        if (now - it->second < std::chrono::seconds{120}) {
+            return false;
+        }
+        it->second = now;
+    }
+    ++g_lines;
+    return true;
+}
+
+static double Seconds() {
+    return std::chrono::duration<double>(Clock::now() - g_start).count();
+}
+
+static std::string Describe(bool storage) {
+    std::string out;
+    for (const auto& s : g_sampled) {
+        if (s.storage != storage) {
+            continue;
+        }
+        out += fmt::format(" [{:#x}", s.address);
+        if (s.image_address != s.address) {
+            out += fmt::format(" in {:#x}", s.image_address);
+        }
+        out += fmt::format(" {} {}w level {}+{} layer {}+{} of {}/{}]", vk::to_string(s.format),
+                           s.width, s.base_level, s.levels, s.base_layer, s.layers,
+                           s.image_levels, s.image_layers);
+    }
+    return out.empty() ? std::string{" none"} : out;
+}
+} // namespace ProbeWatch
 
 static Shader::PushData MakeUserData(const AmdGpu::Regs& regs) {
     // TODO(roamic): Add support for multiple viewports and geometry shaders when ViewportIndex
@@ -792,6 +873,7 @@ bool Rasterizer::BindResources(const Pipeline* pipeline) {
     set_writes.clear();
     buffer_infos.clear();
     image_infos.clear();
+    ProbeWatch::g_sampled.clear();
 
     bool uses_dma = false;
 
@@ -1080,6 +1162,21 @@ bool Rasterizer::IsComputeImageCopy(const Pipeline* pipeline) {
     // Perform image copy
     VideoCore::Image& src_image = desc0.is_written ? image1 : image0;
     VideoCore::Image& dst_image = desc0.is_written ? image0 : image1;
+    if (ProbeWatch::Enabled() &&
+        (ProbeWatch::Watched(src_image, src_image.info.size.width, src_image.info.size.height) ||
+         ProbeWatch::Watched(dst_image, dst_image.info.size.width, dst_image.info.size.height)) &&
+        ProbeWatch::Take((dst_image.info.guest_address * 31) ^ info.pgm_hash ^ 1)) {
+        LOG_INFO(Render_Vulkan,
+                 "ProbeWatch: {:.2f} s compute copy {:016x} done as an image copy: {:#x} {} "
+                 "{}x{} levels {} layers {} -> {:#x} {} {}x{} levels {} layers {}",
+                 ProbeWatch::Seconds(), info.pgm_hash, src_image.info.guest_address,
+                 vk::to_string(src_image.info.pixel_format), src_image.info.size.width,
+                 src_image.info.size.height, src_image.info.resources.levels,
+                 src_image.info.resources.layers, dst_image.info.guest_address,
+                 vk::to_string(dst_image.info.pixel_format), dst_image.info.size.width,
+                 dst_image.info.size.height, dst_image.info.resources.levels,
+                 dst_image.info.resources.layers);
+    }
     runtime.CopyColorAndDepth(&src_image, &dst_image);
     return true;
 }
@@ -1131,6 +1228,19 @@ bool Rasterizer::IsComputeImageClear(const Pipeline* pipeline) {
 
     // Perform image clear
     const float* values = reinterpret_cast<float*>(buf0.base_address);
+    if (ProbeWatch::Enabled() &&
+        ProbeWatch::Watched(image1, image1.info.size.width, image1.info.size.height) &&
+        ProbeWatch::Take((image1.info.guest_address * 31) ^ info.pgm_hash ^ 2)) {
+        LOG_INFO(Render_Vulkan,
+                 "ProbeWatch: {:.2f} s compute clear {:016x} done as an image clear: {:#x} {} "
+                 "{}x{} levels {} layers {}, values {} {} {} {} (words {:#x} {:#x} {:#x} {:#x})",
+                 ProbeWatch::Seconds(), info.pgm_hash, image1.info.guest_address,
+                 vk::to_string(image1.info.pixel_format), image1.info.size.width,
+                 image1.info.size.height, image1.info.resources.levels,
+                 image1.info.resources.layers, values[0], values[1], values[2], values[3],
+                 std::bit_cast<u32>(values[0]), std::bit_cast<u32>(values[1]),
+                 std::bit_cast<u32>(values[2]), std::bit_cast<u32>(values[3]));
+    }
     const vk::ClearValue clear = {
         .color = {.float32 = std::array<float, 4>{values[0], values[1], values[2], values[3]}},
     };
@@ -1355,9 +1465,41 @@ void Rasterizer::BindTextures(const Shader::Info& stage, Shader::Backend::Bindin
             }
             image.usage.storage |= is_storage;
             image.usage.texture |= !is_storage;
+            if (ProbeWatch::Enabled()) {
+                const auto& range = desc.view_info.range;
+                ProbeWatch::g_sampled.push_back({
+                    .image_address = image.info.guest_address,
+                    .address = desc.info.guest_address,
+                    .format = image.info.pixel_format,
+                    .width = image.info.size.width,
+                    .base_level = range.base.level,
+                    .levels = range.extent.levels,
+                    .base_layer = range.base.layer,
+                    .layers = range.extent.layers,
+                    .image_levels = image.info.resources.levels,
+                    .image_layers = image.info.resources.layers,
+                    .storage = is_storage,
+                    .watched = is_storage && ProbeWatch::Watched(image, desc.info.size.width,
+                                                                 desc.info.size.height),
+                });
+            }
 
             image_infos.emplace_back(VK_NULL_HANDLE, *image_view.image_view,
                                      image.backing->state.layout);
+        }
+    }
+
+    if (ProbeWatch::Enabled() && stage.sw_stage == Shader::SwStage::Compute) {
+        for (const auto& written : ProbeWatch::g_sampled) {
+            if (!written.watched ||
+                !ProbeWatch::Take((written.address * 31) ^ stage.pgm_hash ^ written.base_level)) {
+                continue;
+            }
+            LOG_INFO(Render_Vulkan,
+                     "ProbeWatch: {:.2f} s compute {:016x} writes{} | reads{}",
+                     ProbeWatch::Seconds(), stage.pgm_hash, ProbeWatch::Describe(true),
+                     ProbeWatch::Describe(false));
+            break;
         }
     }
 
@@ -1437,6 +1579,24 @@ RenderState Rasterizer::BeginRendering(const GraphicsPipeline* pipeline) {
         const auto& col_buf = regs.color_buffers[cb];
         const bool is_clear = texture_cache.IsMetaCleared(col_buf.CmaskAddress(), slice);
         texture_cache.TouchMeta(col_buf.CmaskAddress(), slice, false);
+        if (ProbeWatch::Enabled() &&
+            ProbeWatch::Watched(*image, desc.info.size.width, desc.info.size.height)) {
+            const auto* fs = pipeline->GetStages()[u32(Shader::SwStage::Fragment)];
+            const u64 fs_hash = fs ? fs->pgm_hash : 0;
+            if (ProbeWatch::Take((col_buf.Address() * 31) ^ fs_hash)) {
+                LOG_INFO(Render_Vulkan,
+                         "ProbeWatch: {:.2f} s draw fs {:016x} into {:#x} {}x{} {} -> image "
+                         "{:#x} {}x{} levels {} layers {}, level {} layer {}{}{} | reads{}",
+                         ProbeWatch::Seconds(), fs_hash, col_buf.Address(),
+                         desc.info.size.width, desc.info.size.height,
+                         vk::to_string(desc.info.pixel_format), image->info.guest_address,
+                         image->info.size.width, image->info.size.height,
+                         image->info.resources.levels, image->info.resources.layers, mip, slice,
+                         is_clear ? ", cleared first" : "",
+                         regs.blend_control[cb].enable ? ", blended" : "",
+                         ProbeWatch::Describe(false));
+            }
+        }
 
         if (image->binding.is_bound) {
             ASSERT_MSG(!image->binding.force_general,

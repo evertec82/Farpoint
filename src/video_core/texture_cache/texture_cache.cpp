@@ -889,6 +889,20 @@ std::tuple<ImageId, int, int> TextureCache::ResolveOverlap(const ImageInfo& imag
                 // We have a larger image created and a separate one, representing a subres of it
                 // bound as render target. In this case we need to rebind render target.
                 if (cache_image.binding.is_target) {
+                    // Diagnostic (Farpoint: the green world, see ProbeWatch in vk_rasterizer.cpp).
+                    static u32 target_lines = 0; // GPU thread only
+                    if (image_info.resources.layers >= 6 && image_info.resources.levels > 1 &&
+                        target_lines < 200) {
+                        ++target_lines;
+                        LOG_INFO(Render_Vulkan,
+                                 "ProbeWatch: target image {:#x} {}x{} {} is level {} layer {} of "
+                                 "the image asked for at {:#x}; dropped without a copy{}",
+                                 cache_image.info.guest_address, cache_image.info.size.width,
+                                 cache_image.info.size.height,
+                                 vk::to_string(cache_image.info.pixel_format), mip, slice,
+                                 image_info.guest_address,
+                                 merged_image_id ? "" : " (no image yet to rebind to)");
+                    }
                     cache_image.binding.needs_rebind = 1u;
                     if (merged_image_id) {
                         GetImage(merged_image_id).binding.is_target = 1u;
@@ -899,10 +913,41 @@ std::tuple<ImageId, int, int> TextureCache::ResolveOverlap(const ImageInfo& imag
                 }
 
                 // We need to have a larger, already allocated image to copy this one into
+                // Diagnostic (Farpoint: the green world, see ProbeWatch in vk_rasterizer.cpp):
+                // pieces copied into, or left out of, a layered image with levels are listed.
+                static u32 piece_lines = 0; // GPU thread only
+                const bool watch_piece = image_info.resources.layers >= 6 &&
+                                         image_info.resources.levels > 1 && piece_lines < 400;
                 if (merged_image_id) {
                     auto& merged_image = slot_images[merged_image_id];
+                    if (watch_piece) {
+                        ++piece_lines;
+                        LOG_INFO(Render_Vulkan,
+                                 "ProbeWatch: image {:#x} {}x{} {}{} copied into level {} layer "
+                                 "{} of {:#x}",
+                                 cache_image.info.guest_address, cache_image.info.size.width,
+                                 cache_image.info.size.height,
+                                 vk::to_string(cache_image.info.pixel_format),
+                                 True(cache_image.flags & ImageFlagBits::GpuModified)
+                                     ? " (drawn by the GPU)"
+                                     : "",
+                                 mip, slice, merged_image.info.guest_address);
+                    }
                     runtime.CopyMip(&cache_image, &merged_image, mip, slice);
                     FreeImage(cache_image_id);
+                } else if (watch_piece) {
+                    ++piece_lines;
+                    LOG_INFO(Render_Vulkan,
+                             "ProbeWatch: image {:#x} {}x{} {}{} is level {} layer {} of the image "
+                             "asked for at {:#x}, but there is no image yet to copy it into; "
+                             "left out",
+                             cache_image.info.guest_address, cache_image.info.size.width,
+                             cache_image.info.size.height,
+                             vk::to_string(cache_image.info.pixel_format),
+                             True(cache_image.flags & ImageFlagBits::GpuModified)
+                                 ? " (drawn by the GPU)"
+                                 : "",
+                             mip, slice, image_info.guest_address);
                 }
             }
         }
@@ -1000,6 +1045,19 @@ ImageId TextureCache::FindImage(ImageDesc& desc, bool exact_fmt) {
     if (!image_id) {
         image_id = slot_images.Insert(instance, runtime, slot_image_views, info);
         RegisterImage(image_id);
+        // Diagnostic (Farpoint: the green world, see ProbeWatch in vk_rasterizer.cpp).
+        static u32 new_lines = 0; // GPU thread only
+        if (info.resources.layers >= 6 && info.resources.levels > 1 && new_lines < 200) {
+            ++new_lines;
+            LOG_INFO(Render_Vulkan,
+                     "ProbeWatch: new image {:#x} {}x{} {} levels {} layers {} ({})",
+                     info.guest_address, info.size.width, info.size.height,
+                     vk::to_string(info.pixel_format), info.resources.levels,
+                     info.resources.layers,
+                     desc.type == BindingType::RenderTarget ? "as a target"
+                     : desc.type == BindingType::Storage    ? "as storage"
+                                                            : "as a texture");
+        }
     }
 
     Image& image = slot_images[image_id];
