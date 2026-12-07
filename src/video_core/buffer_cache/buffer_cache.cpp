@@ -491,9 +491,24 @@ bool BufferCache::SynchronizeMemory(const Buffer* arena, VAddr device_addr, u32 
 
 bool BufferCache::SynchronizeMemoryFromImage(const Buffer* arena, VAddr device_addr, u32 size) {
     if (auto type = texture_cache.IsMeta(device_addr)) {
+        // The constants below stand in for metadata the emulator does not keep. They are
+        // written over the GPU-side copy of this memory only, so that memory and its GPU-side
+        // copy now differ. Unless the range is marked as changed by the CPU afterwards, the
+        // constant stays there as if it were the memory's content, and anything that later
+        // reads the GPU-side copy of this range takes it (Farpoint: texture memory once used
+        // for a depth buffer's metadata; the title's GPU copies of texture levels then spread
+        // 0x0000000F over the smaller levels of its lightmaps, giving dark, dotted patches).
+        // SHADPS4_META_FILL_STICKY=1 restores the old behaviour.
+        static const bool sticky = [] {
+            const char* value = std::getenv("SHADPS4_META_FILL_STICKY");
+            return value != nullptr && value[0] == '1';
+        }();
         if (*type == TextureCache::MetaType::HTile) {
             static constexpr u32 ZmaskUncompressed = 0xf;
             runtime.FillBuffer(arena, arena->Offset(device_addr), size, ZmaskUncompressed);
+            if (!sticky && !IsRegionGpuModified(device_addr, size)) {
+                memory_tracker->MarkRegionAsCpuModified(device_addr, size);
+            }
             return true;
         } else if (*type == TextureCache::MetaType::CMask && CmaskFill() != 0) {
             // A shader reads a colour target's fast-clear mask (four bits a tile, one for each
@@ -503,6 +518,9 @@ bool BufferCache::SynchronizeMemoryFromImage(const Buffer* arena, VAddr device_a
             // from the target", which is always right here.
             static constexpr u32 CmaskAllDrawn = 0xffffffff;
             runtime.FillBuffer(arena, arena->Offset(device_addr), size, CmaskAllDrawn);
+            if (!sticky && !IsRegionGpuModified(device_addr, size)) {
+                memory_tracker->MarkRegionAsCpuModified(device_addr, size);
+            }
             static std::atomic<u32> logged{0};
             if (logged.fetch_add(1, std::memory_order_relaxed) < 8) {
                 LOG_INFO(Render_Vulkan,

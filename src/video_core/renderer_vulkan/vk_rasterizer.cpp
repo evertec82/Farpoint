@@ -1656,7 +1656,25 @@ void Rasterizer::CopyBuffer(VAddr dst, VAddr src, u32 num_bytes, bool dst_gds, b
         if (src_gds) {
             return {gds_buffer, src};
         }
-        return buffer_cache.ObtainBuffer(src, num_bytes, false, true);
+        // A copy takes what is in memory (or what the GPU wrote there). It must not be handed
+        // the stand-in constant the buffer cache gives shaders that read a depth buffer's or a
+        // colour target's metadata: that path (texel-buffer reads) is skipped for an address
+        // registered as metadata. SHADPS4_META_FILL_STICKY=1 restores the old behaviour.
+        static const bool sticky = [] {
+            const char* value = std::getenv("SHADPS4_META_FILL_STICKY");
+            return value != nullptr && value[0] == '1';
+        }();
+        const bool is_meta = !sticky && texture_cache.IsMeta(src).has_value();
+        if (is_meta) {
+            static u32 logged = 0; // GPU thread only
+            if (logged++ < 16) {
+                LOG_INFO(Render_Vulkan,
+                         "A memory copy reads {:#x} ({} bytes to {:#x}), registered as surface "
+                         "metadata: memory used, not the stand-in constant",
+                         src, num_bytes, dst);
+            }
+        }
+        return buffer_cache.ObtainBuffer(src, num_bytes, false, !is_meta);
     }();
     const auto [dst_buffer, dst_offset] = [&] -> std::pair<const VideoCore::Buffer*, u64> {
         if (dst_gds) {
