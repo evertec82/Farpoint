@@ -4,8 +4,10 @@
 #include "common/farpoint_probe.h"
 #include "common/slow_operation.h"
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cstdlib>
+#include <string_view>
 #include <magic_enum/magic_enum.hpp>
 
 #include "common/alignment.h"
@@ -437,6 +439,27 @@ void BufferCache::EnsureResident(const Buffer* arena, u64 first_block, u64 last_
     runtime.CopyBuffer(staging.buffer, bda_pagetable_buffer.get(), copies);
 }
 
+} // namespace VideoCore
+
+namespace Common {
+// How a shader's read of a colour fast-clear mask is answered: 1 as "all drawn", 0 with what
+// the memory holds (the older behaviour, with a warning). SHADPS4_CMASK_READS=raw starts at 0;
+// Farpoint's Ctrl+Shift+M switches it while running (see vr_tracker.cpp).
+std::atomic<int> g_cmask_fill{-1};
+} // namespace Common
+
+namespace VideoCore {
+
+static int CmaskFill() {
+    int mode = Common::g_cmask_fill.load(std::memory_order_relaxed);
+    if (mode < 0) {
+        const char* value = std::getenv("SHADPS4_CMASK_READS");
+        mode = value != nullptr && std::string_view{value} == "raw" ? 0 : 1;
+        Common::g_cmask_fill.store(mode, std::memory_order_relaxed);
+    }
+    return mode;
+}
+
 bool BufferCache::SynchronizeMemory(const Buffer* arena, VAddr device_addr, u32 size,
                                     bool is_written, bool is_texel_buffer) {
     boost::container::small_vector<vk::BufferCopy, 4> copies;
@@ -468,6 +491,22 @@ bool BufferCache::SynchronizeMemoryFromImage(const Buffer* arena, VAddr device_a
         if (*type == TextureCache::MetaType::HTile) {
             static constexpr u32 ZmaskUncompressed = 0xf;
             runtime.FillBuffer(arena, arena->Offset(device_addr), size, ZmaskUncompressed);
+            return true;
+        } else if (*type == TextureCache::MetaType::CMask && CmaskFill() != 0) {
+            // A shader reads a colour target's fast-clear mask (four bits a tile, one for each
+            // quarter that has been drawn to since the clear). Clears are carried out at once
+            // here and no mask is kept, so what was in that memory was whatever the title last
+            // left there. The reader is told every tile has been drawn to: "take the colour
+            // from the target", which is always right here.
+            static constexpr u32 CmaskAllDrawn = 0xffffffff;
+            runtime.FillBuffer(arena, arena->Offset(device_addr), size, CmaskAllDrawn);
+            static std::atomic<u32> logged{0};
+            if (logged.fetch_add(1, std::memory_order_relaxed) < 8) {
+                LOG_INFO(Render_Vulkan,
+                         "A shader reads a colour fast-clear mask at {:#x}, {} bytes: answered "
+                         "as all drawn",
+                         device_addr, size);
+            }
             return true;
         } else {
             using Clock = std::chrono::steady_clock;

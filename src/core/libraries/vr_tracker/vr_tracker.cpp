@@ -379,6 +379,10 @@ s32 PS4_SYSV_ABI sceVrTrackerGetPlayAreaWarningInfo(OrbisVrTrackerPlayAreaWarnin
 //    controller or holds the gun's foregrip, using the title's own attach functions.
 // Addresses are those of CUSA04508 01.xx as decompiled (image base 0) and are each checked
 // before anything is changed.
+namespace Common {
+extern std::atomic<int> g_cmask_fill; // video_core/buffer_cache/buffer_cache.cpp
+} // namespace Common
+
 namespace FarpointLeftHand {
 
 constexpr u64 PadPoseSlot = 0x47391d8;
@@ -1596,6 +1600,20 @@ static void Keys(u64 base) {
             Sound(now_on);
         }
         r_was_down = r_down;
+    }
+    // Ctrl+Shift+M: how a shader's read of a colour fast-clear mask is answered (see
+    // buffer_cache.cpp): "all drawn" (high beep) or what the memory holds (low beep).
+    {
+        static bool m_was_down = false;
+        const bool m_down = chord && (GetAsyncKeyState('M') & 0x8000) != 0;
+        if (m_down && !m_was_down) {
+            const bool now_on = Common::g_cmask_fill.load(std::memory_order_relaxed) == 0;
+            Common::g_cmask_fill.store(now_on ? 1 : 0, std::memory_order_relaxed);
+            LOG_INFO(Lib_VrTracker, "Farpoint: fast-clear mask reads now answered {}",
+                     now_on ? "as all drawn" : "with what the memory holds");
+            Sound(now_on);
+        }
+        m_was_down = m_down;
     }
     if (g_count == 0) {
         return;
