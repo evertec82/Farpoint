@@ -37,6 +37,10 @@ namespace Common {
 // Farpoint, Ctrl+Shift+L: textures read at their largest copy only, to tell whether a fault
 // lives in the smaller copies a texture carries for distance.
 std::atomic<bool> g_full_size_textures{false};
+// Ctrl+Shift+X: write out the textures the next two seconds of draws read.
+std::atomic<u32> g_texture_capture_requests{0};
+// Ctrl+Shift+U: every texture is read again from the title's memory the next time it is used.
+std::atomic<u32> g_texture_refresh_requests{0};
 } // namespace Common
 
 namespace VideoCore {
@@ -45,65 +49,81 @@ static constexpr u32 MAX_IMAGES = std::numeric_limits<u16>::max();
 static constexpr u32 MAX_IMAGE_VIEWS = std::numeric_limits<u16>::max();
 static constexpr u32 MAX_SAMPLERS = std::numeric_limits<u16>::max();
 
-static void CaptureSampledTexture(const Image& image) {
+static void CaptureSampledTexture(const Image& image, const ImageViewInfo& view) {
 #ifdef _WIN32
-    static const bool enabled = std::getenv("SHADPS4_TEXTURE_SOURCE_CAPTURE") != nullptr;
-    if (!enabled || !image.info.props.is_block) {
-        return;
-    }
+    // Asked for with Ctrl+Shift+X in Farpoint, or (with SHADPS4_TEXTURE_SOURCE_CAPTURE set) by
+    // creating the file user/capture-texture-sources. For two seconds every texture with
+    // smaller copies that a draw reads is written out as the title's memory holds it, with a
+    // text file describing it, so that its copies can be compared with one another.
+    static const bool by_file = std::getenv("SHADPS4_TEXTURE_SOURCE_CAPTURE") != nullptr;
+    static u32 requests_seen = 0;
     static std::chrono::steady_clock::time_point next_poll{}, deadline{};
     static std::filesystem::path directory;
     static std::set<std::tuple<VAddr, u32, u32>> seen;
     static u64 total_bytes = 0;
     const auto now = std::chrono::steady_clock::now();
-    if (now >= next_poll) {
+    const u32 requests = Common::g_texture_capture_requests.load(std::memory_order_relaxed);
+    bool start = requests != requests_seen;
+    requests_seen = requests;
+    if (by_file && now >= next_poll) {
         next_poll = now + std::chrono::seconds(1);
         std::error_code ec;
-        if (std::filesystem::remove("user/capture-texture-sources", ec)) {
-            directory = std::filesystem::path("user/captures") /
-                        fmt::format("texture-sources-{}", GetTickCount64());
-            std::filesystem::create_directories(directory, ec);
-            if (ec) {
-                return;
-            }
-            seen.clear();
-            total_bytes = 0;
-            deadline = now + std::chrono::seconds(2);
-            LOG_INFO(Render_Vulkan, "Texture source capture: {}", directory.string());
+        start |= std::filesystem::remove("user/capture-texture-sources", ec);
+    }
+    if (start) {
+        std::error_code ec;
+        directory = std::filesystem::path("user/captures") /
+                    fmt::format("texture-sources-{}", GetTickCount64());
+        std::filesystem::create_directories(directory, ec);
+        if (ec) {
+            LOG_WARNING(Render_Vulkan, "Texture source capture: cannot make {}",
+                        directory.string());
+            return;
         }
+        seen.clear();
+        total_bytes = 0;
+        deadline = now + std::chrono::seconds(2);
+        LOG_INFO(Render_Vulkan, "Texture source capture: {}", directory.string());
     }
     const auto& info = image.info;
-    if (now >= deadline || seen.size() >= 128 || info.guest_size == 0 ||
-        info.guest_size > 16_MB) {
+    if (now >= deadline || seen.size() >= 1024 || info.guest_size == 0 ||
+        info.guest_size > 96_MB || info.resources.levels < 2 ||
+        True(image.flags & ImageFlagBits::GpuModified)) {
         return;
     }
     const auto key = std::make_tuple(info.guest_address, info.guest_size,
-                                   static_cast<u32>(info.pixel_format));
-    if (total_bytes + info.guest_size > 256_MB || !seen.insert(key).second) {
+                                     static_cast<u32>(info.pixel_format));
+    if (total_bytes + info.guest_size > 1536_MB || !seen.insert(key).second) {
         return;
     }
+    // The same read an upload makes: pages the title has not mapped come back as zeros.
     std::vector<u8> bytes(info.guest_size);
-    SIZE_T copied = 0;
-    if (!ReadProcessMemory(GetCurrentProcess(), reinterpret_cast<void*>(info.guest_address),
-                           bytes.data(), bytes.size(), &copied) || copied != bytes.size()) {
-        LOG_WARNING(Render_Vulkan, "Texture source unreadable: {:#x}", info.guest_address);
-        return;
-    }
+    Core::Memory::Instance()->CopySparseMemory(info.guest_address, bytes.data(), bytes.size());
     total_bytes += bytes.size();
-    const auto stem = fmt::format("{:x}_{}", info.guest_address,
-                                  static_cast<u32>(info.pixel_format));
+    const auto stem =
+        fmt::format("{:x}_{}", info.guest_address, static_cast<u32>(info.pixel_format));
     std::ofstream data(directory / (stem + ".bin"), std::ios::binary);
     data.write(reinterpret_cast<const char*>(bytes.data()), bytes.size());
     std::ofstream meta(directory / (stem + ".txt"));
-    meta << fmt::format("format={} width={} height={} depth={} pitch={} bits={} levels={} layers={} tile={} bank={} alt={} gpu_modified={}\n",
-                        vk::to_string(info.pixel_format), info.size.width, info.size.height,
-                        info.size.depth, info.pitch, info.num_bits, info.resources.levels,
-                        info.resources.layers, static_cast<u32>(info.tile_mode), info.bank_swizzle,
-                        info.alt_tile, True(image.flags & ImageFlagBits::GpuModified));
+    meta << fmt::format(
+        "format={} width={} height={} depth={} pitch={} bits={} levels={} layers={} tile={} "
+        "bank={} alt={} block={} tiled={} micro_tiled_mips={} flags={:#x} size={}\n",
+        vk::to_string(info.pixel_format), info.size.width, info.size.height, info.size.depth,
+        info.pitch, info.num_bits, info.resources.levels, info.resources.layers,
+        static_cast<u32>(info.tile_mode), info.bank_swizzle, info.alt_tile,
+        u32(info.props.is_block), u32(info.props.is_tiled), info.micro_tiled_mips,
+        static_cast<u32>(image.flags), info.guest_size);
+    meta << fmt::format("view base_level={} levels={} base_layer={} layers={} min_lod={}\n",
+                        view.range.base.level, view.range.extent.levels, view.range.base.layer,
+                        view.range.extent.layers, view.min_lod);
     for (u32 m = 0; m < info.resources.levels; ++m) {
         const auto& mip = info.mips_layout[m];
         meta << fmt::format("mip={} offset={} size={} pitch={} height={}\n", m, mip.offset,
                             mip.size, mip.pitch, mip.height);
+    }
+    if (seen.size() == 1024) {
+        LOG_INFO(Render_Vulkan, "Texture source capture: 1024 textures reached, {} MiB",
+                 total_bytes >> 20);
     }
 #endif
 }
@@ -935,8 +955,26 @@ ImageView& TextureCache::FindTexture(ImageId image_id, const ImageDesc& desc) {
             download_images.emplace(image_id);
         }
     }
+    if (const u32 epoch = Common::g_texture_refresh_requests.load(std::memory_order_relaxed);
+        image.refresh_epoch != epoch) {
+        image.refresh_epoch = epoch;
+        if (desc.type != BindingType::Storage &&
+            False(image.flags & (ImageFlagBits::GpuModified | ImageFlagBits::GpuDirty)) &&
+            !image.usage.render_target && !image.usage.depth_target &&
+            image.info.guest_address != 0) {
+            std::scoped_lock lk{image.mutex};
+            image.flags |= ImageFlagBits::CpuDirty;
+            UntrackImage(image_id);
+            static u32 logged_epoch = 0; // GPU thread only
+            if (logged_epoch != epoch) {
+                logged_epoch = epoch;
+                LOG_INFO(Render_Vulkan, "Textures are being read again from memory (request {})",
+                         epoch);
+            }
+        }
+    }
     UpdateImage(image_id);
-    CaptureSampledTexture(image);
+    CaptureSampledTexture(image, desc.view_info);
     return image.FindView(desc.view_info);
 }
 

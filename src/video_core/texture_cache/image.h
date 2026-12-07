@@ -164,6 +164,7 @@ public:
     u64 lru_id{};
     u64 tick_accessed_last{};
     u64 hash{};
+    u32 refresh_epoch{}; ///< Last forced re-read this image has had (Farpoint, Ctrl+Shift+U)
 
     struct {
         u32 texture : 1;

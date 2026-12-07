@@ -387,6 +387,8 @@ extern std::atomic<bool> g_relax_depth_equal;
 extern std::atomic<u32> g_frame_capture_requests;
 extern std::atomic<u32> g_skip_draws;
 extern std::atomic<bool> g_full_size_textures; // video_core/texture_cache/texture_cache.cpp
+extern std::atomic<u32> g_texture_capture_requests;
+extern std::atomic<u32> g_texture_refresh_requests;
 } // namespace Common
 
 namespace FarpointLeftHand {
@@ -1690,6 +1692,28 @@ static void Keys(u64 base) {
         d_was_down = d_down;
         t_was_down = t_down;
         l_was_down = l_down;
+    }
+    // Ctrl+Shift+U: every texture is read again from the title's memory at its next use.
+    // Ctrl+Shift+X: the textures read in the next two seconds are written to user\\captures.
+    {
+        static bool u_was_down = false;
+        static bool x_was_down = false;
+        const bool u_down = chord && (GetAsyncKeyState('U') & 0x8000) != 0;
+        const bool x_down = chord && (GetAsyncKeyState('X') & 0x8000) != 0;
+        if (u_down && !u_was_down) {
+            const u32 number =
+                Common::g_texture_refresh_requests.fetch_add(1, std::memory_order_relaxed) + 1;
+            LOG_INFO(Lib_VrTracker, "Farpoint: texture re-read {} asked for", number);
+            Sound(true);
+        }
+        if (x_down && !x_was_down) {
+            const u32 number =
+                Common::g_texture_capture_requests.fetch_add(1, std::memory_order_relaxed) + 1;
+            LOG_INFO(Lib_VrTracker, "Farpoint: texture capture {} asked for", number);
+            Sound(true);
+        }
+        u_was_down = u_down;
+        x_was_down = x_down;
     }
     if (g_count == 0) {
         return;
