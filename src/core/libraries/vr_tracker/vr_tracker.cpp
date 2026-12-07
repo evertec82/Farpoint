@@ -385,6 +385,8 @@ extern std::atomic<int> g_cmask_fill; // video_core/buffer_cache/buffer_cache.cp
 extern std::atomic<int> g_partial_stencil_clears;
 extern std::atomic<bool> g_relax_depth_equal;
 extern std::atomic<u32> g_frame_capture_requests;
+extern std::atomic<u32> g_skip_draws;
+extern std::atomic<bool> g_full_size_textures; // video_core/texture_cache/texture_cache.cpp
 } // namespace Common
 
 namespace FarpointLeftHand {
@@ -1653,6 +1655,41 @@ static void Keys(u64 base) {
         p_was_down = p_down;
         e_was_down = e_down;
         c_was_down = c_down;
+    }
+    // Ctrl+Shift+D: surface decals left out. Ctrl+Shift+T: see-through surfaces left out.
+    // Ctrl+Shift+L: textures read at their largest copy only. All three are for finding which
+    // part of the picture a fault comes from; a high beep means the part is left out.
+    {
+        static bool d_was_down = false;
+        static bool t_was_down = false;
+        static bool l_was_down = false;
+        const bool d_down = chord && (GetAsyncKeyState('D') & 0x8000) != 0;
+        const bool t_down = chord && (GetAsyncKeyState('T') & 0x8000) != 0;
+        const bool l_down = chord && (GetAsyncKeyState('L') & 0x8000) != 0;
+        if (d_down && !d_was_down) {
+            const bool now_on =
+                ((Common::g_skip_draws.fetch_xor(1, std::memory_order_relaxed) ^ 1) & 1) != 0;
+            LOG_INFO(Lib_VrTracker, "Farpoint: surface decals now {}",
+                     now_on ? "left out" : "drawn");
+            Sound(now_on);
+        }
+        if (t_down && !t_was_down) {
+            const bool now_on =
+                ((Common::g_skip_draws.fetch_xor(2, std::memory_order_relaxed) ^ 2) & 2) != 0;
+            LOG_INFO(Lib_VrTracker, "Farpoint: see-through surfaces now {}",
+                     now_on ? "left out" : "drawn");
+            Sound(now_on);
+        }
+        if (l_down && !l_was_down) {
+            const bool now_on = !Common::g_full_size_textures.load(std::memory_order_relaxed);
+            Common::g_full_size_textures.store(now_on, std::memory_order_relaxed);
+            LOG_INFO(Lib_VrTracker, "Farpoint: textures now read {}",
+                     now_on ? "at their largest copy only" : "as the title asks");
+            Sound(now_on);
+        }
+        d_was_down = d_down;
+        t_was_down = t_down;
+        l_was_down = l_down;
     }
     if (g_count == 0) {
         return;

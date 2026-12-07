@@ -161,6 +161,10 @@ namespace Common {
 std::atomic<int> g_partial_stencil_clears{-1}; // -1: not read yet; 1 on; 0 off (Ctrl+Shift+P)
 std::atomic<bool> g_relax_depth_equal{false};   // Ctrl+Shift+E
 std::atomic<u32> g_frame_capture_requests{0};   // Ctrl+Shift+C
+// Draws left out, to find which part of a frame a fault comes from. Bit 0: draws into three
+// colour targets at once with blending (Farpoint: surface decals, Ctrl+Shift+D). Bit 1: blended
+// draws into the scene's colour only (Farpoint: see-through surfaces, Ctrl+Shift+T).
+std::atomic<u32> g_skip_draws{0};
 } // namespace Common
 
 namespace Vulkan {
@@ -553,6 +557,13 @@ void Rasterizer::Draw(bool is_indexed, u32 index_offset) {
     EyeCensus(regs, pipeline, regs.num_indices * regs.num_instances.NumInstances());
     FrameCapture(regs, pipeline, regs.num_indices * regs.num_instances.NumInstances(),
                  is_indexed);
+    if (const u32 skip = Common::g_skip_draws.load(std::memory_order_relaxed);
+        skip != 0 && regs.blend_control[0].enable) {
+        const u32 mask = regs.color_target_mask.raw;
+        if (((skip & 1) && mask == 0xfff) || ((skip & 2) && mask == 0x7)) {
+            return;
+        }
+    }
 
     PrepareRenderState(pipeline);
     if (!BindResources(pipeline)) {

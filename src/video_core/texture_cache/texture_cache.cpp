@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: Copyright 2024-2026 shadPS4 Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+#include <atomic>
 #include <limits>
 #include <cstdlib>
 #include <set>
@@ -31,6 +32,12 @@
 #include "video_core/texture_cache/host_compatibility.h"
 #include "video_core/texture_cache/texture_cache.h"
 #include "video_core/texture_cache/tile_manager.h"
+
+namespace Common {
+// Farpoint, Ctrl+Shift+L: textures read at their largest copy only, to tell whether a fault
+// lives in the smaller copies a texture carries for distance.
+std::atomic<bool> g_full_size_textures{false};
+} // namespace Common
 
 namespace VideoCore {
 
@@ -1090,10 +1097,13 @@ vk::Sampler TextureCache::GetSampler(const AmdGpu::Sampler& sharp,
                                      AmdGpu::BorderColorBuffer border_color_base,
                                      const bool is_depth) {
     // Compare and plain uses of one S# need separate samplers.
-    const u64 hash = HashCombine(XXH3_64bits(&sharp, sizeof(sharp)), is_depth);
+    const bool full_size_only = Common::g_full_size_textures.load(std::memory_order_relaxed);
+    const u64 hash = HashCombine(XXH3_64bits(&sharp, sizeof(sharp)),
+                                 u64(is_depth) | (full_size_only ? 2ull : 0ull));
     const auto [it, new_sampler] = samplers.try_emplace(hash);
     if (new_sampler) {
-        it->second = slot_samplers.Insert(instance, sharp, border_color_base, is_depth);
+        it->second =
+            slot_samplers.Insert(instance, sharp, border_color_base, is_depth, full_size_only);
         Sampler& sampler = slot_samplers[it->second];
         sampler.hash = hash;
         sampler_lru_cache.Insert(sampler, gc_tick);
