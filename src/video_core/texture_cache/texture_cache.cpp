@@ -39,6 +39,8 @@ namespace Common {
 // Farpoint, Ctrl+Shift+L: textures read at their largest copy only, to tell whether a fault
 // lives in the smaller copies a texture carries for distance.
 std::atomic<int> g_full_size_textures{0}; // 0 off; 1 largest copy only; 2 no bias only
+// Ctrl+Shift+V: one class of textures is shown at its largest level only (see FindTexture).
+std::atomic<int> g_top_level_class{0};
 // Ctrl+Shift+X: write out the textures the next two seconds of draws read.
 std::atomic<u32> g_texture_capture_requests{0};
 // Ctrl+Shift+U: every texture is read again from the title's memory the next time it is used.
@@ -1008,8 +1010,35 @@ ImageId TextureCache::FindImageFromRange(VAddr address, size_t size, bool ensure
     return {};
 }
 
-ImageView& TextureCache::FindTexture(ImageId image_id, const ImageDesc& desc) {
+ImageView& TextureCache::FindTexture(ImageId image_id, const ImageDesc& desc_in) {
     Image& image = slot_images[image_id];
+    // A diagnostic (Ctrl+Shift+V): the textures of one class are seen at their largest level
+    // only, as Ctrl+Shift+L does for all of them, to find which class the darkened pieces on
+    // Farpoint's rocks come from. 1 all, 2 written by the GPU, 3 loaded from memory, 4 cube or
+    // array, 5 block-compressed single-layer, 6 other single-layer.
+    ImageDesc desc_copy = desc_in;
+    if (const int top_class = Common::g_top_level_class.load(std::memory_order_relaxed);
+        top_class != 0 && desc_in.type != BindingType::Storage &&
+        desc_in.view_info.range.extent.levels > 1) {
+        const bool gpu_written = True(image.flags & ImageFlagBits::GpuModified) ||
+                                 image.usage.render_target || image.usage.depth_target;
+        const bool layered = image.info.resources.layers > 1;
+        const bool block = image.info.props.is_block;
+        bool chosen = false;
+        switch (top_class) {
+        case 1: chosen = true; break;
+        case 2: chosen = gpu_written; break;
+        case 3: chosen = !gpu_written; break;
+        case 4: chosen = layered; break;
+        case 5: chosen = !layered && block; break;
+        case 6: chosen = !layered && !block; break;
+        default: break;
+        }
+        if (chosen) {
+            desc_copy.view_info.range.extent.levels = 1;
+        }
+    }
+    const ImageDesc& desc = desc_copy;
     if (desc.type == BindingType::Storage) {
         image.flags |= ImageFlagBits::GpuModified;
         if (readback_linear_images && (!image.info.props.is_tiled || image.info.size.width <= 8) &&

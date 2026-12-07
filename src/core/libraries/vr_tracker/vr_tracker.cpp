@@ -388,6 +388,7 @@ extern std::atomic<u32> g_frame_capture_requests;
 extern std::atomic<u32> g_skip_draws;
 extern std::atomic<int> g_full_size_textures; // video_core/texture_cache/texture_cache.cpp
 extern std::atomic<u32> g_texture_capture_requests;
+extern std::atomic<int> g_top_level_class;
 extern std::atomic<u32> g_texture_refresh_requests;
 } // namespace Common
 
@@ -1593,6 +1594,19 @@ static void Sound(bool high) {
     std::thread{[high] { Beep(high ? 1320 : 440, 70); }}.detach();
 }
 
+// Several short high beeps (none: one low beep), for keys that step through numbered states.
+static void Count(int times) {
+    std::thread{[times] {
+        if (times == 0) {
+            Beep(440, 70);
+        }
+        for (int i = 0; i < times; ++i) {
+            Beep(1320, 60);
+            std::this_thread::sleep_for(std::chrono::milliseconds(90));
+        }
+    }}.detach();
+}
+
 static void Keys(u64 base) {
     static std::array<bool, 10> was_down{};
     const bool chord = (GetAsyncKeyState(0x11) & 0x8000) != 0 && // Ctrl
@@ -1700,6 +1714,21 @@ static void Keys(u64 base) {
             Sound(now_on);
         }
         b_was_down = b_down;
+        // Ctrl+Shift+V: steps through the classes of textures shown at their largest level only
+        // (0 none, then 1-6; one high beep per step number, a low beep for none).
+        static bool v_was_down = false;
+        const bool v_down = chord && (GetAsyncKeyState('V') & 0x8000) != 0;
+        if (v_down && !v_was_down) {
+            static constexpr const char* names[] = {
+                "none", "all", "written by the GPU", "loaded from memory", "cube or array",
+                "block-compressed, one layer", "other, one layer"};
+            const int next = (Common::g_top_level_class.load(std::memory_order_relaxed) + 1) % 7;
+            Common::g_top_level_class.store(next, std::memory_order_relaxed);
+            LOG_INFO(Lib_VrTracker, "Farpoint: largest level only for textures: {} ({})", next,
+                     names[next]);
+            Count(next);
+        }
+        v_was_down = v_down;
         d_was_down = d_down;
         t_was_down = t_down;
         l_was_down = l_down;
