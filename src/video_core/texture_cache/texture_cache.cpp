@@ -1061,7 +1061,7 @@ ImageView& TextureCache::FindTexture(ImageId image_id, const ImageDesc& desc_in)
                               (top_class == 24 && width <= 1024));
         }
         if (top_class >= 31 && top_class <= 35 && bc23) {
-            static constexpr u32 kept[] = {2, 3, 4, 6, 8};
+            static constexpr u16 kept[] = {2, 3, 4, 6, 8};
             desc_copy.view_info.range.extent.levels =
                 std::min(desc_copy.view_info.range.extent.levels, kept[top_class - 31]);
         } else if (chosen) {
