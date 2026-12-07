@@ -692,6 +692,39 @@ std::tuple<ImageId, int, int> TextureCache::ResolveOverlap(const ImageInfo& imag
             cache_image.info.resources.levels == 1 && image_info.resources.layers == 1 &&
             cache_image.info.resources.layers == 1;
 
+        // More layers asked for than the cached image has (Farpoint: a cube render target for a
+        // reflection or sky-light capture placed where a single-layer texture used to be). A
+        // view of the old image cannot hold the other faces, so every face would be drawn into
+        // layer 0 and the capture comes out wrong (the green world after some level changes).
+        // Treated like pool reuse instead: a new image is made. Same format and larger is left
+        // to the expansion below, which keeps the old content. SHADPS4_LAYER_OVERLAP_VIEW=1
+        // restores the old behaviour.
+        static const bool layer_view = [] {
+            const char* value = std::getenv("SHADPS4_LAYER_OVERLAP_VIEW");
+            return value != nullptr && value[0] == '1';
+        }();
+        const bool expandable = image_info.pixel_format == cache_image.info.pixel_format &&
+                                image_info.type == cache_image.info.type &&
+                                image_info.guest_size > cache_image.info.guest_size;
+        if (!layer_view && image_info.resources.layers > cache_image.info.resources.layers &&
+            image_info.type != AmdGpu::ImageType::Color3D &&
+            cache_image.info.type != AmdGpu::ImageType::Color3D && !expandable) {
+            static u32 logged = 0; // GPU thread only
+            if (logged++ < 16) {
+                LOG_INFO(Render_Vulkan,
+                         "Image at {:#x}: {} layers asked for, {} cached ({} levels, {}); new "
+                         "image made{}",
+                         image_info.guest_address, image_info.resources.layers,
+                         cache_image.info.resources.layers, cache_image.info.resources.levels,
+                         vk::to_string(cache_image.info.pixel_format),
+                         safe_to_delete ? ", old one freed" : "");
+            }
+            if (safe_to_delete) {
+                FreeImage(cache_image_id);
+            }
+            return {merged_image_id, -1, -1};
+        }
+
         // Size and resources are less than or equal, use image view.
         if (image_info.pixel_format != cache_image.info.pixel_format ||
             image_info.guest_size <= cache_image.info.guest_size || pow2_padding_only) {
