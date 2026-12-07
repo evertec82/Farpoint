@@ -12,12 +12,18 @@ Sampler::Sampler(const Vulkan::Instance& instance, const AmdGpu::Sampler& sample
                  const AmdGpu::BorderColorBuffer border_color_base, const bool is_depth,
                  const int full_size_only) {
     using namespace Vulkan;
-    const bool anisotropy_enable = instance.IsAnisotropicFilteringSupported() &&
-                                   (AmdGpu::IsAnisoFilter(sampler.xy_mag_filter) ||
-                                    AmdGpu::IsAnisoFilter(sampler.xy_min_filter));
+    // full_size_only == 3 (a diagnostic, Ctrl+Shift+A): 16x anisotropic filtering on every
+    // filtered sampler, whatever the title asked for.
+    const bool force_aniso = full_size_only == 3 &&
+                             sampler.mip_filter.Value() != AmdGpu::MipFilter::None &&
+                             instance.IsAnisotropicFilteringSupported();
+    const bool anisotropy_enable = force_aniso || (instance.IsAnisotropicFilteringSupported() &&
+                                                   (AmdGpu::IsAnisoFilter(sampler.xy_mag_filter) ||
+                                                    AmdGpu::IsAnisoFilter(sampler.xy_min_filter)));
     const float max_anisotropy =
-        anisotropy_enable ? std::clamp(sampler.MaxAniso(), 1.0f, instance.MaxSamplerAnisotropy())
-                          : 1.0f;
+        force_aniso         ? std::min(16.0f, instance.MaxSamplerAnisotropy())
+        : anisotropy_enable ? std::clamp(sampler.MaxAniso(), 1.0f, instance.MaxSamplerAnisotropy())
+                            : 1.0f;
     auto border_color = LiverpoolToVK::BorderColor(sampler.border_color_type);
     if (border_color == vk::BorderColor::eFloatCustomEXT &&
         !instance.IsCustomBorderColorSupported()) {

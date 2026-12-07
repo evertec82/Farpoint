@@ -38,7 +38,8 @@
 namespace Common {
 // Farpoint, Ctrl+Shift+L: textures read at their largest copy only, to tell whether a fault
 // lives in the smaller copies a texture carries for distance.
-std::atomic<int> g_full_size_textures{0}; // 0 off; 1 largest copy only; 2 no bias only
+std::atomic<int> g_full_size_textures{0}; // 0 off; 1 largest copy only; 2 no bias only;
+                                          // 3 16x anisotropic filtering everywhere
 // Ctrl+Shift+V: one class of textures is shown at its largest level only (see FindTexture).
 std::atomic<int> g_top_level_class{0};
 // Ctrl+Shift+X: write out the textures the next two seconds of draws read.
@@ -1032,7 +1033,19 @@ ImageView& TextureCache::FindTexture(ImageId image_id, const ImageDesc& desc_in)
         case 4: chosen = layered; break;
         case 5: chosen = !layered && block; break;
         case 6: chosen = !layered && !block; break;
-        default: break;
+        default: {
+            // 11-14 (Ctrl+Shift+N): block-compressed single-layer textures by format.
+            const auto format = static_cast<u32>(image.info.pixel_format);
+            const bool bc1 = format >= 131 && format <= 134;    // BC1
+            const bool bc23 = format >= 135 && format <= 138;   // BC2, BC3
+            const bool bc45 = format >= 139 && format <= 142;   // BC4, BC5
+            const bool one_block = !layered && block;
+            chosen = (top_class == 11 && one_block && bc1) ||
+                     (top_class == 12 && one_block && bc23) ||
+                     (top_class == 13 && one_block && bc45) ||
+                     (top_class == 14 && one_block && !bc1 && !bc23 && !bc45);
+            break;
+        }
         }
         if (chosen) {
             desc_copy.view_info.range.extent.levels = 1;

@@ -1722,13 +1722,41 @@ static void Keys(u64 base) {
             static constexpr const char* names[] = {
                 "none", "all", "written by the GPU", "loaded from memory", "cube or array",
                 "block-compressed, one layer", "other, one layer"};
-            const int next = (Common::g_top_level_class.load(std::memory_order_relaxed) + 1) % 7;
+            const int now = Common::g_top_level_class.load(std::memory_order_relaxed);
+            const int next = ((now > 6 ? 0 : now) + 1) % 7;
             Common::g_top_level_class.store(next, std::memory_order_relaxed);
             LOG_INFO(Lib_VrTracker, "Farpoint: largest level only for textures: {} ({})", next,
                      names[next]);
             Count(next);
         }
         v_was_down = v_down;
+        // Ctrl+Shift+N: steps through block-compressed single-layer textures by format, shown at
+        // their largest level only: 0 none, 1 BC1, 2 BC2/BC3, 3 BC4/BC5, 4 other.
+        static bool n_was_down = false;
+        const bool n_down = chord && (GetAsyncKeyState('N') & 0x8000) != 0;
+        if (n_down && !n_was_down) {
+            static constexpr const char* names[] = {"none", "BC1", "BC2/BC3", "BC4/BC5",
+                                                    "other block formats"};
+            const int now = Common::g_top_level_class.load(std::memory_order_relaxed);
+            const int step = now >= 11 && now <= 14 ? now - 10 : 0;
+            const int next = (step + 1) % 5;
+            Common::g_top_level_class.store(next == 0 ? 0 : next + 10, std::memory_order_relaxed);
+            LOG_INFO(Lib_VrTracker, "Farpoint: largest level only for block textures: {} ({})",
+                     next, names[next]);
+            Count(next);
+        }
+        n_was_down = n_down;
+        // Ctrl+Shift+A: 16x anisotropic filtering on every filtered sampler.
+        static bool a_was_down = false;
+        const bool a_down = chord && (GetAsyncKeyState('A') & 0x8000) != 0;
+        if (a_down && !a_was_down) {
+            const bool now_on = Common::g_full_size_textures.load(std::memory_order_relaxed) != 3;
+            Common::g_full_size_textures.store(now_on ? 3 : 0, std::memory_order_relaxed);
+            LOG_INFO(Lib_VrTracker, "Farpoint: 16x anisotropic filtering everywhere {}",
+                     now_on ? "on" : "off");
+            Sound(now_on);
+        }
+        a_was_down = a_down;
         d_was_down = d_down;
         t_was_down = t_down;
         l_was_down = l_down;
