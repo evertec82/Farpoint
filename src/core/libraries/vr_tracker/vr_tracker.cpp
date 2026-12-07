@@ -13,6 +13,7 @@
 #include <mutex>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <utility>
 #include <vector>
@@ -1428,6 +1429,8 @@ static std::array<Held, 16> g_held;
 static u32 g_count = 0;
 static std::thread::id g_game_thread;
 static std::atomic<bool> g_text_pending{false};
+static std::atomic<bool> g_either_eye_installed{false};
+static std::atomic<bool> g_either_eye_on{false};
 
 static void Parse() {
     const char* text = std::getenv("SHADPS4_FARPOINT_CVARS");
@@ -1573,13 +1576,30 @@ static void Apply(u64 base) {
 extern "C" __declspec(dllimport) short __stdcall GetAsyncKeyState(int key);
 extern "C" __declspec(dllimport) int __stdcall Beep(unsigned long frequency,
                                                     unsigned long milliseconds);
+// (On a thread of its own: the sound holds its caller up for as long as it lasts.)
+static void Sound(bool high) {
+    std::thread{[high] { Beep(high ? 1320 : 440, 70); }}.detach();
+}
+
 static void Keys(u64 base) {
     static std::array<bool, 10> was_down{};
+    const bool chord = (GetAsyncKeyState(0x11) & 0x8000) != 0 && // Ctrl
+                       (GetAsyncKeyState(0x10) & 0x8000) != 0;   // Shift
+    // Ctrl+Shift+R: the right-edge object fix (see EitherEye), when it is installed.
+    if (g_either_eye_installed.load(std::memory_order_relaxed)) {
+        static bool r_was_down = false;
+        const bool r_down = chord && (GetAsyncKeyState('R') & 0x8000) != 0;
+        if (r_down && !r_was_down) {
+            const bool now_on = !g_either_eye_on.load(std::memory_order_relaxed);
+            g_either_eye_on.store(now_on, std::memory_order_relaxed);
+            LOG_INFO(Lib_VrTracker, "Farpoint either eye: switched {}", now_on ? "on" : "off");
+            Sound(now_on);
+        }
+        r_was_down = r_down;
+    }
     if (g_count == 0) {
         return;
     }
-    const bool chord = (GetAsyncKeyState(0x11) & 0x8000) != 0 && // Ctrl
-                       (GetAsyncKeyState(0x10) & 0x8000) != 0;   // Shift
     for (int digit = 0; digit < 10; ++digit) {
         const bool down = chord && (GetAsyncKeyState('0' + digit) & 0x8000) != 0;
         const bool pressed = down && !was_down[digit];
@@ -1604,7 +1624,7 @@ static void Keys(u64 base) {
             continue;
         }
         Apply(base);
-        Beep(now_on ? 1320 : 440, 70);
+        Sound(now_on);
     }
 }
 #else
@@ -1931,7 +1951,7 @@ static std::atomic<u64> g_kept{0};
 
 static u64 PS4_SYSV_ABI BoxTestHook(u8* volume, const float* centre, const void* half_size) {
     const u64 inside = g_box_test(volume, centre, half_size);
-    if ((inside & 0xff) != 0) {
+    if ((inside & 0xff) != 0 || !Cvars::g_either_eye_on.load(std::memory_order_relaxed)) {
         return inside;
     }
     u8* const view = volume - VolumeInView;
@@ -1955,8 +1975,10 @@ static u64 PS4_SYSV_ABI BoxTestHook(u8* volume, const float* centre, const void*
 }
 
 static void Install(u64 base) {
+    // "1": on. "key": installed but off until Ctrl+Shift+R (which switches it either way).
     const char* value = std::getenv("SHADPS4_FARPOINT_EITHER_EYE_CULL");
-    if (value == nullptr || value[0] != '1') {
+    const bool on = value != nullptr && value[0] == '1';
+    if (!on && !(value != nullptr && std::string_view{value} == "key")) {
         return;
     }
     u8* const spare = reinterpret_cast<u8*>(base + Spare);
@@ -1983,7 +2005,10 @@ static void Install(u64 base) {
             static_cast<s32>(static_cast<s64>(Spare) - static_cast<s64>(site) - 5);
         std::memcpy(reinterpret_cast<u8*>(base + site) + 1, &to_spare, sizeof(to_spare));
     }
-    LOG_INFO(Lib_VrTracker, "Farpoint either eye: installed");
+    Cvars::g_either_eye_on.store(on, std::memory_order_relaxed);
+    Cvars::g_either_eye_installed.store(true, std::memory_order_relaxed);
+    LOG_INFO(Lib_VrTracker, "Farpoint either eye: installed, {} (Ctrl+Shift+R switches it)",
+             on ? "on" : "off");
 }
 } // namespace EitherEye
 
