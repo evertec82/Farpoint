@@ -444,10 +444,33 @@ void Runtime::UpdatePad(const DeviceState& host_state) {
     pad_host_pose_time = std::chrono::steady_clock::now();
 }
 
+// SHADPS4_XR_LOST_CONTROLLER=glide restores the older behaviour for a tracked controller that
+// stops being tracked (asleep, or the headset's own menu open): gliding to an assumed place
+// that follows the head. By default it now stays exactly where and how it was last tracked,
+// reported as still. A pose that keeps changing while nothing tracks it reached different
+// parts of a title at different moments (in Farpoint the gun's ammunition display wandered
+// off the gun).
+static bool HoldLostPad() {
+    static const bool hold = [] {
+        const char* value = std::getenv("SHADPS4_XR_LOST_CONTROLLER");
+        return !(value != nullptr && std::string_view{value} == "glide");
+    }();
+    return hold;
+}
+static DeviceState g_held_pad;
+static bool g_held_pad_valid = false;
+
 void Runtime::ReleasePad() {
     std::scoped_lock lock{mutex};
     if (!pad_position_tracked) {
         return;
+    }
+    if (HoldLostPad()) {
+        g_held_pad = pad;
+        g_held_pad.linear_velocity = {};
+        g_held_pad.angular_velocity = {};
+        g_held_pad_valid = true;
+        LOG_INFO(Core_Vr, "The tracked controller is lost: held where it was");
     }
     pad_position_tracked = false;
     // From where it was, it glides to where it is assumed to be; it points the way its own
@@ -1020,6 +1043,12 @@ DeviceState Runtime::GetPad() {
     std::scoped_lock lock{mutex};
     if (pad.sequence != 0 && pad_position_tracked) {
         return pad;
+    }
+    if (g_held_pad_valid && HoldLostPad()) {
+        DeviceState held = g_held_pad;
+        held.sequence = pad.sequence;
+        held.tracked = true;
+        return held;
     }
 
     // Nothing locates the controller, so hold it at a fixed reach. Hanging it off the head
