@@ -1746,6 +1746,34 @@ static void Keys(u64 base) {
             Count(next);
         }
         n_was_down = n_down;
+        // Ctrl+Shift+J / K: steps within BC2/BC3 textures (see TextureCache::FindTexture).
+        // J: largest level only for 1 sRGB, 2 not sRGB, 3 at least 2048 wide, 4 at most 1024.
+        // K: all of them keep only their first 1 2, 2 3, 3 4, 4 6, 5 8 levels.
+        static bool j_was_down = false;
+        static bool k_was_down = false;
+        const bool j_down = chord && (GetAsyncKeyState('J') & 0x8000) != 0;
+        const bool k_down = chord && (GetAsyncKeyState('K') & 0x8000) != 0;
+        if (j_down && !j_was_down) {
+            static constexpr const char* names[] = {"none", "sRGB", "not sRGB", "2048 wide or more",
+                                                    "1024 wide or less"};
+            const int now = Common::g_top_level_class.load(std::memory_order_relaxed);
+            const int next = ((now >= 21 && now <= 24 ? now - 20 : 0) + 1) % 5;
+            Common::g_top_level_class.store(next == 0 ? 0 : next + 20, std::memory_order_relaxed);
+            LOG_INFO(Lib_VrTracker, "Farpoint: largest level only for BC3 textures: {} ({})", next,
+                     names[next]);
+            Count(next);
+        }
+        if (k_down && !k_was_down) {
+            static constexpr const char* names[] = {"all", "2", "3", "4", "6", "8"};
+            const int now = Common::g_top_level_class.load(std::memory_order_relaxed);
+            const int next = ((now >= 31 && now <= 35 ? now - 30 : 0) + 1) % 6;
+            Common::g_top_level_class.store(next == 0 ? 0 : next + 30, std::memory_order_relaxed);
+            LOG_INFO(Lib_VrTracker, "Farpoint: BC3 textures keep their first {} levels",
+                     names[next]);
+            Count(next);
+        }
+        j_was_down = j_down;
+        k_was_down = k_down;
         // Ctrl+Shift+A: 16x anisotropic filtering on every filtered sampler.
         static bool a_was_down = false;
         const bool a_down = chord && (GetAsyncKeyState('A') & 0x8000) != 0;

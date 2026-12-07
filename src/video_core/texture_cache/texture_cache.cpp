@@ -1047,7 +1047,24 @@ ImageView& TextureCache::FindTexture(ImageId image_id, const ImageDesc& desc_in)
             break;
         }
         }
-        if (chosen) {
+        // 21-24 (Ctrl+Shift+J): BC2/BC3 single-layer textures split further: 21 sRGB, 22 not
+        // sRGB, 23 at least 2048 wide, 24 at most 1024 wide.
+        // 31-35 (Ctrl+Shift+K): every BC2/BC3 single-layer texture keeps only its first 2, 3, 4,
+        // 6 or 8 levels.
+        const auto format = static_cast<u32>(image.info.pixel_format);
+        const bool bc23 = !layered && block && format >= 135 && format <= 138;
+        const bool srgb = format == 136 || format == 138;
+        const u32 width = image.info.size.width;
+        if (top_class >= 21 && top_class <= 24) {
+            chosen = bc23 && ((top_class == 21 && srgb) || (top_class == 22 && !srgb) ||
+                              (top_class == 23 && width >= 2048) ||
+                              (top_class == 24 && width <= 1024));
+        }
+        if (top_class >= 31 && top_class <= 35 && bc23) {
+            static constexpr u32 kept[] = {2, 3, 4, 6, 8};
+            desc_copy.view_info.range.extent.levels =
+                std::min(desc_copy.view_info.range.extent.levels, kept[top_class - 31]);
+        } else if (chosen) {
             desc_copy.view_info.range.extent.levels = 1;
         }
     }
