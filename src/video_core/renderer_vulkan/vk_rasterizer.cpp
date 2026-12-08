@@ -2,11 +2,13 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <cmath>
 #include <atomic>
 #include <bit>
 #include <cstdlib>
+#include <cstring>
 #include <fstream>
 #include <set>
 #include <mutex>
@@ -305,9 +307,286 @@ std::atomic<u32> g_frame_capture_requests{0};   // Ctrl+Shift+C
 // colour targets at once with blending (Farpoint: surface decals, Ctrl+Shift+D). Bit 1: blended
 // draws into the scene's colour only (Farpoint: see-through surfaces, Ctrl+Shift+T).
 std::atomic<u32> g_skip_draws{0};
+std::atomic<u32> g_view_dump_requests{0}; // Ctrl+Shift+W (see DlssProbe)
 } // namespace Common
 
 namespace Vulkan {
+
+// DLSS groundwork (Farpoint, diagnostic). Farpoint has no temporal anti-aliasing: each eye ends
+// with FXAA, after the tone mapper. DLSS would take FXAA's place, and needs per eye: the colour
+// FXAA reads, the scene depth, and the camera of this frame and the last (motion vectors are
+// to be made from depth and the two cameras: the title writes none). This finds UE4's View
+// uniform buffer by its contents (ViewRectMin at 0x760, ViewSizeAndInvSize at 0x770: an eye's
+// rectangle in the two-eye target) and logs once a second, per eye, what the frames had:
+// whether the buffer was there, the projection, the jitter fields, and whether the previous
+// frame's matrices it carries (PrevViewProj 0x3F0, PrevTranslatedWorldToClip 0x4F0,
+// ClipToPrevClip 0x6E0) agree with what the last frame's buffer said; and what FXAA reads and
+// writes and which depth target the frame wrote. Ctrl+Shift+W (and once, 600 frames in) writes
+// each eye's buffer to user\log\view-ub-<eye>-<n>.bin. SHADPS4_DLSS_PROBE=0: off.
+namespace DlssProbe {
+using Clock = std::chrono::steady_clock;
+constexpr u64 FxaaPs = 0xe1028ad4c71cdd15ull;
+constexpr u64 TonemapPs[] = {0x7b148ac6ac511901ull, 0x9dc4c239158febc1ull};
+constexpr u32 ViewBytes = 0xEB0;
+constexpr u32 ViewFloats = ViewBytes / 4;
+
+struct Eye {
+    std::array<float, ViewFloats> current{};
+    std::array<float, ViewFloats> previous{};
+    bool have_current{};
+    bool have_previous{};
+    VAddr address{};
+    u32 buffers_this_frame{};
+    // This second.
+    u32 frames{};
+    u32 without_view{};
+    u32 most_buffers{};
+    u32 checked{};
+    u32 matched{};
+    float worst_world{};
+    float worst_translated{};
+    double clip_sum{};
+    float clip_worst{};
+    u32 total_frames{};
+    u32 dumps{};
+};
+static Eye g_eyes[2]; // GPU thread only
+static int g_tonemap_eye = -1;
+static bool g_in_fxaa = false;
+struct Read {
+    VAddr address;
+    u32 width;
+    u32 height;
+    u32 data_format;
+    u32 number_format;
+    u32 tiling;
+};
+static std::vector<Read> g_fxaa_reads;
+static VAddr g_fxaa_target{};
+static u32 g_fxaa_pitch{};
+static u32 g_fxaa_height{};
+static s32 g_fxaa_scissor[2][4]{};
+static VAddr g_depth{};
+static u32 g_depth_pitch{};
+static u32 g_depth_height{};
+static u32 g_depth_format{};
+static VAddr g_frame_depth{};
+static u32 g_frame_depth_pitch{};
+static u32 g_frame_depth_height{};
+static u32 g_frame_depth_format{};
+static Clock::time_point g_period = Clock::now();
+static u32 g_dump_seen{};
+
+static bool Enabled() {
+    static const bool on = [] {
+        const char* value = std::getenv("SHADPS4_DLSS_PROBE");
+        return value == nullptr || value[0] != '0';
+    }();
+    return on;
+}
+
+static float Float(const u8* bytes, u32 offset) {
+    float value;
+    std::memcpy(&value, bytes + offset, sizeof(value));
+    return value;
+}
+
+/// Every buffer a shader is given: is it the View uniform buffer of an eye?
+static void OnBuffer(VAddr address, u64 size) {
+    if (size < ViewBytes || !Enabled()) {
+        return;
+    }
+    const u8* bytes = std::bit_cast<const u8*>(address);
+    const float width = Float(bytes, 0x770);
+    const float height = Float(bytes, 0x774);
+    if (!(width >= 256.0f && width <= 8192.0f && height >= 256.0f && height <= 8192.0f) ||
+        std::abs(Float(bytes, 0x778) * width - 1.0f) > 1e-3f ||
+        std::abs(Float(bytes, 0x77C) * height - 1.0f) > 1e-3f || Float(bytes, 0x764) != 0.0f) {
+        return;
+    }
+    const float left = Float(bytes, 0x760);
+    const int eye = left == 0.0f ? 0 : std::abs(left - width) < 0.5f ? 1 : -1;
+    if (eye < 0) {
+        return;
+    }
+    Eye& e = g_eyes[eye];
+    // (The buffer is bound by most of the frame's draws. UE4 fills a uniform buffer before its
+    // first use and does not change it: one copy a frame and address.)
+    if (e.have_current && address == e.address) {
+        return;
+    }
+    ++e.buffers_this_frame;
+    e.address = address;
+    std::memcpy(e.current.data(), bytes, ViewBytes);
+    e.have_current = true;
+}
+
+static float Deviation(const float* a, const float* b) {
+    float worst = 0.0f;
+    float scale = 1e-6f;
+    for (int i = 0; i < 16; ++i) {
+        worst = std::max(worst, std::abs(a[i] - b[i]));
+        scale = std::max(scale, std::abs(b[i]));
+    }
+    return worst / scale;
+}
+
+static void Dump(int eye, const Eye& e) {
+    const auto path = Common::FS::GetUserPath(Common::FS::PathType::LogDir) /
+                      fmt::format("view-ub-{}-{}.bin", eye == 0 ? "left" : "right", e.dumps);
+    std::ofstream file{path, std::ios::binary};
+    file.write(reinterpret_cast<const char*>(e.current.data()), ViewBytes);
+    LOG_INFO(Render_Vulkan, "DLSS probe: the {} eye's View buffer written to {}",
+             eye == 0 ? "left" : "right", path.string());
+}
+
+static void Report() {
+    for (int eye = 0; eye < 2; ++eye) {
+        Eye& e = g_eyes[eye];
+        const float* v = e.previous.data();
+        const float* p = v + 0x180 / 4; // ViewToClip
+        const float* taa = v + 0x890 / 4;
+        u32 stereo_raw;
+        std::memcpy(&stereo_raw, v + 0xA20 / 4, sizeof(stereo_raw));
+        LOG_INFO(Render_Vulkan,
+                 "DLSS probe, {} eye: {} frames ({} without a View buffer, up to {} buffers a "
+                 "frame), rect {}x{} at {}; ViewToClip [{:.4f} {:.4f} {:.4f} {:.4f} | {:.4f} "
+                 "{:.4f} {:.4f} {:.4f} | {:.4f} {:.4f} {:.5f} {:.4f} | {:.4f} {:.4f} {:.5f} "
+                 "{:.4f}]; TemporalAAParams {:.4f} {:.4f} {:.4f} {:.4f}; StereoPassIndex {:#x}; "
+                 "last frame's matrices: {} of {} agree (worst {:.1e} world, {:.1e} "
+                 "translated); ClipToPrevClip off identity: mean {:.1e}, worst {:.1e}",
+                 eye == 0 ? "left" : "right", e.frames, e.without_view, e.most_buffers,
+                 v[0x770 / 4], v[0x774 / 4], v[0x760 / 4], p[0], p[1], p[2], p[3], p[4], p[5],
+                 p[6], p[7], p[8], p[9], p[10], p[11], p[12], p[13], p[14], p[15], taa[0],
+                 taa[1], taa[2], taa[3], stereo_raw, e.matched, e.checked, e.worst_world,
+                 e.worst_translated, e.frames != 0 ? e.clip_sum / e.frames : 0.0,
+                 e.clip_worst);
+        e.frames = e.without_view = e.most_buffers = e.checked = e.matched = 0;
+        e.worst_world = e.worst_translated = e.clip_worst = 0.0f;
+        e.clip_sum = 0.0;
+    }
+    std::string reads;
+    for (const Read& read : g_fxaa_reads) {
+        reads += fmt::format(" {:#x} {}x{} format {}/{} tiling {};", read.address, read.width,
+                             read.height, read.data_format, read.number_format, read.tiling);
+    }
+    LOG_INFO(Render_Vulkan,
+             "DLSS probe: FXAA writes {:#x} ({}x{}, scissors {},{}-{},{} and {},{}-{},{}) and "
+             "reads{}; the frame's widest depth target written: {:#x} ({}x{}, format {})",
+             g_fxaa_target, g_fxaa_pitch, g_fxaa_height, g_fxaa_scissor[0][0],
+             g_fxaa_scissor[0][1], g_fxaa_scissor[0][2], g_fxaa_scissor[0][3],
+             g_fxaa_scissor[1][0], g_fxaa_scissor[1][1], g_fxaa_scissor[1][2],
+             g_fxaa_scissor[1][3], reads.empty() ? std::string{" nothing"} : reads, g_depth,
+             g_depth_pitch, g_depth_height, g_depth_format);
+}
+
+/// An eye's frame ends with its FXAA draw.
+static void EndEyeFrame(int eye) {
+    Eye& e = g_eyes[eye];
+    ++e.frames;
+    ++e.total_frames;
+    e.most_buffers = std::max(e.most_buffers, e.buffers_this_frame);
+    e.buffers_this_frame = 0;
+    if (!e.have_current) {
+        ++e.without_view;
+        return;
+    }
+    const float* now = e.current.data();
+    if (e.have_previous) {
+        const float* before = e.previous.data();
+        const float world = Deviation(now + 0x3F0 / 4, before + 0x040 / 4);
+        const float translated = Deviation(now + 0x4F0 / 4, before + 0x000 / 4);
+        ++e.checked;
+        if (world < 1e-4f || translated < 1e-4f) {
+            ++e.matched;
+        }
+        e.worst_world = std::max(e.worst_world, world);
+        e.worst_translated = std::max(e.worst_translated, translated);
+    }
+    static constexpr float Identity[16] = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1};
+    float off = 0.0f;
+    for (int i = 0; i < 16; ++i) {
+        off = std::max(off, std::abs(now[0x6E0 / 4 + i] - Identity[i]));
+    }
+    e.clip_sum += off;
+    e.clip_worst = std::max(e.clip_worst, off);
+    const u32 requests = Common::g_view_dump_requests.load(std::memory_order_relaxed);
+    if (e.total_frames == 600 || (requests != g_dump_seen && e.dumps < 64)) {
+        Dump(eye, e);
+        ++e.dumps;
+        if (eye == 1) {
+            g_dump_seen = requests;
+        }
+    }
+    e.previous = e.current;
+    e.have_previous = true;
+    e.have_current = false;
+}
+
+/// Every draw: FXAA, the tone mapper before it (which eye), and the depth targets written.
+static void OnDraw(const AmdGpu::Regs& regs, const GraphicsPipeline* pipeline) {
+    g_in_fxaa = false;
+    if (!Enabled()) {
+        return;
+    }
+    const auto stages = pipeline->GetStages();
+    const Shader::Info* fs = stages[u32(Shader::SwStage::Fragment)];
+    const u64 hash = fs != nullptr ? fs->pgm_hash : 0;
+    if (regs.depth_buffer.DepthValid() && regs.depth_control.depth_write_enable &&
+        regs.depth_buffer.Pitch() >= g_frame_depth_pitch) {
+        g_frame_depth = regs.depth_buffer.DepthAddress();
+        g_frame_depth_pitch = regs.depth_buffer.Pitch();
+        g_frame_depth_height = regs.depth_buffer.Height();
+        g_frame_depth_format = static_cast<u32>(regs.depth_buffer.z_info.format);
+    }
+    if (hash == TonemapPs[0] || hash == TonemapPs[1]) {
+        const float left = regs.viewports[0].xoffset - std::abs(regs.viewports[0].xscale);
+        const u32 pitch = regs.color_buffers[0].Address() != 0 ? regs.color_buffers[0].Pitch() : 0;
+        g_tonemap_eye = left > pitch * 0.25f ? 1 : 0;
+        return;
+    }
+    if (hash != FxaaPs) {
+        return;
+    }
+    g_in_fxaa = true;
+    const int eye = g_tonemap_eye == 1 ? 1 : 0;
+    const auto& target = regs.color_buffers[0];
+    g_fxaa_target = target.Address();
+    g_fxaa_pitch = target.Address() != 0 ? target.Pitch() : 0;
+    g_fxaa_height = target.Address() != 0 ? target.Height() : 0;
+    const auto& scissor = regs.generic_scissor;
+    g_fxaa_scissor[eye][0] = s16(scissor.top_left_x);
+    g_fxaa_scissor[eye][1] = s16(scissor.top_left_y);
+    g_fxaa_scissor[eye][2] = scissor.bottom_right_x;
+    g_fxaa_scissor[eye][3] = scissor.bottom_right_y;
+    g_fxaa_reads.clear();
+    EndEyeFrame(eye);
+    if (eye == 1) {
+        g_depth = g_frame_depth;
+        g_depth_pitch = g_frame_depth_pitch;
+        g_depth_height = g_frame_depth_height;
+        g_depth_format = g_frame_depth_format;
+        g_frame_depth_pitch = 0;
+        const auto now = Clock::now();
+        if (now - g_period >= std::chrono::seconds{1}) {
+            g_period = now;
+            Report();
+        }
+    }
+}
+
+/// A texture the FXAA draw reads.
+static void OnTexture(const AmdGpu::Image& tsharp) {
+    if (!g_in_fxaa || g_fxaa_reads.size() >= 4) {
+        return;
+    }
+    g_fxaa_reads.push_back({tsharp.Address(), static_cast<u32>(tsharp.width) + 1,
+                            static_cast<u32>(tsharp.height) + 1,
+                            static_cast<u32>(tsharp.data_format),
+                            static_cast<u32>(tsharp.num_format),
+                            static_cast<u32>(tsharp.tiling_index)});
+}
+} // namespace DlssProbe
 
 // A stencil clear that covers part of the target only (Farpoint: an effect missing from one
 // eye). The title draws both eyes into one wide target and clears the stencil buffer for one
@@ -695,6 +974,7 @@ void Rasterizer::Draw(bool is_indexed, u32 index_offset) {
         return;
     }
     EyeCensus(regs, pipeline, regs.num_indices * regs.num_instances.NumInstances());
+    DlssProbe::OnDraw(regs, pipeline);
     FrameCapture(regs, pipeline, regs.num_indices * regs.num_instances.NumInstances(),
                  is_indexed);
     if (const u32 skip = Common::g_skip_draws.load(std::memory_order_relaxed);
@@ -1441,6 +1721,9 @@ void Rasterizer::BindBuffers(const Shader::Info& stage, Shader::Backend::Binding
                                 stage.pgm_hash);
                 }
                 push_data.AddOffset(binding.buffer, adjust);
+                if (!desc.is_written) {
+                    DlssProbe::OnBuffer(vsharp.base_address, size);
+                }
                 buffer_infos.emplace_back(buffer->Handle(), offset_aligned, size + adjust);
                 bound_buffers.emplace_back(buffer, offset, size, src_access);
                 if (desc.is_written) {
@@ -1490,6 +1773,7 @@ void Rasterizer::BindTextures(const Shader::Info& stage, Shader::Backend::Bindin
             continue;
         }
 
+        DlssProbe::OnTexture(tsharp);
         const Shader::MipStorageFallbackMode mip_fallback_mode = image_desc.mip_fallback_mode;
         const u32 num_bindings = image_desc.NumBindings(stage);
 

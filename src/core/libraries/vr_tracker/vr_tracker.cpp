@@ -386,6 +386,7 @@ extern std::atomic<int> g_partial_stencil_clears;
 extern std::atomic<bool> g_relax_depth_equal;
 extern std::atomic<u32> g_frame_capture_requests;
 extern std::atomic<u32> g_skip_draws;
+extern std::atomic<u32> g_view_dump_requests;
 extern std::atomic<int> g_full_size_textures; // video_core/texture_cache/texture_cache.cpp
 extern std::atomic<u32> g_texture_capture_requests;
 extern std::atomic<int> g_top_level_class;
@@ -1810,6 +1811,16 @@ static void Keys(u64 base) {
         }
         u_was_down = u_down;
         x_was_down = x_down;
+        // Ctrl+Shift+W: each eye's View uniform buffer written to user\log (DLSS groundwork).
+        static bool w_was_down = false;
+        const bool w_down = chord && (GetAsyncKeyState('W') & 0x8000) != 0;
+        if (w_down && !w_was_down) {
+            const u32 number =
+                Common::g_view_dump_requests.fetch_add(1, std::memory_order_relaxed) + 1;
+            LOG_INFO(Lib_VrTracker, "Farpoint: View buffer dump {} asked for", number);
+            Sound(true);
+        }
+        w_was_down = w_down;
     }
     if (g_count == 0) {
         return;
