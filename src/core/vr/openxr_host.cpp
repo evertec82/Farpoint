@@ -1658,13 +1658,14 @@ struct OpenXrHost::Impl {
     /// its own. Slower: the push past that dead zone is cut down in proportion. Faster: the
     /// stick goes to the title as it is, and the seat is turned by the rest (Runtime::
     /// TurnViewBy), at the title's speed times what it is short of. SHADPS4_XR_TURN_DEADZONE
-    /// (0.25, the engine's standard) and SHADPS4_XR_GAME_TURN_RATE (degrees a second with the
-    /// stick all the way over; an estimate) are what is assumed of the title.
+    /// (0.25, the game's own) and SHADPS4_XR_GAME_TURN_RATE (degrees a second with the stick
+    /// all the way over: the game's turn speed setting, 30-60, 49 in the save read) are what
+    /// is assumed of the title.
     float SmoothTurn(float stick) {
         static const float dead_zone =
             std::clamp(EnvFloat("SHADPS4_XR_TURN_DEADZONE", 0.25f), 0.0f, 0.9f);
         static const float game_rate =
-            std::clamp(EnvFloat("SHADPS4_XR_GAME_TURN_RATE", 120.0f), 10.0f, 720.0f) /
+            std::clamp(EnvFloat("SHADPS4_XR_GAME_TURN_RATE", 49.0f), 10.0f, 720.0f) /
             57.29578f;
         const auto now = Clock::now();
         const float elapsed =
