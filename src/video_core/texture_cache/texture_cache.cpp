@@ -673,8 +673,66 @@ std::tuple<ImageId, int, int> TextureCache::ResolveOverlap(const ImageInfo& imag
             return {depth_image_id, -1, -1};
         }
 
+        // The cached image's contents are older than memory: the title has written this range
+        // from the CPU since (a file read, for instance) and the cached image was not used after
+        // that. Expanding it would copy those old contents over the freshly read data; for
+        // levels the old image has, only memory is right. Farpoint: a pool address once used by
+        // a GPU-drawn 128-bit target (256x256, one level) is reused for a BC3 1024x1024 texture,
+        // and the expansion below put the old target's texels over the texture's largest level,
+        // so it read as blank on the card while memory held the real image (sandstorm dust
+        // drawn as dark specks). Treated like pool reuse instead: a new image is made from
+        // memory. SHADPS4_EXPAND_STALE=1 restores the old behaviour.
+        static const bool expand_stale = [] {
+            const char* value = std::getenv("SHADPS4_EXPAND_STALE");
+            return value != nullptr && value[0] == '1';
+        }();
+        // The cases below that copy the cached image into a new one (ExpandImage).
+        const bool will_expand =
+            (image_info.props.is_block && !cache_image.info.props.is_block) ||
+            (image_info.guest_size == cache_image.info.guest_size &&
+             (image_info.type == AmdGpu::ImageType::Color3D ||
+              cache_image.info.type == AmdGpu::ImageType::Color3D)) ||
+            (image_info.pixel_format == cache_image.info.pixel_format &&
+             image_info.guest_size > cache_image.info.guest_size &&
+             image_info.type == cache_image.info.type &&
+             image_info.resources > cache_image.info.resources);
+        if (!expand_stale && will_expand && True(cache_image.flags & ImageFlagBits::CpuDirty)) {
+            static u32 logged = 0; // GPU thread only
+            if (logged++ < 32) {
+                LOG_INFO(Render_Vulkan,
+                         "Image at {:#x}: cached {} {}x{} ({} levels, {} layers{}) changed in "
+                         "memory since; not carried into the {} {}x{} ({} levels) asked for, new "
+                         "image made from memory{}",
+                         image_info.guest_address, vk::to_string(cache_image.info.pixel_format),
+                         cache_image.info.size.width, cache_image.info.size.height,
+                         cache_image.info.resources.levels, cache_image.info.resources.layers,
+                         True(cache_image.flags & ImageFlagBits::GpuModified) ? ", drawn by the GPU"
+                                                                              : "",
+                         vk::to_string(image_info.pixel_format), image_info.size.width,
+                         image_info.size.height, image_info.resources.levels,
+                         safe_to_delete ? ", old one freed" : "");
+            }
+            if (safe_to_delete) {
+                FreeImage(cache_image_id);
+            }
+            return {merged_image_id, -1, -1};
+        }
+
         // Compressed view of uncompressed image with same block size.
         if (image_info.props.is_block && !cache_image.info.props.is_block) {
+            static u32 logged = 0; // GPU thread only
+            if (logged++ < 32) {
+                LOG_INFO(Render_Vulkan,
+                         "Image at {:#x}: {} {}x{} ({} levels) asked for over cached {} {}x{} ({} "
+                         "levels), flags {:#x}; the cached image is copied into its first {} "
+                         "level(s)",
+                         image_info.guest_address, vk::to_string(image_info.pixel_format),
+                         image_info.size.width, image_info.size.height,
+                         image_info.resources.levels, vk::to_string(cache_image.info.pixel_format),
+                         cache_image.info.size.width, cache_image.info.size.height,
+                         cache_image.info.resources.levels, u32(cache_image.flags),
+                         std::min(image_info.resources.levels, cache_image.info.resources.levels));
+            }
             return {ExpandImage(image_info, cache_image_id), -1, -1};
         }
 
