@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
@@ -384,6 +385,53 @@ void Runtime::TurnView(int steps) {
              "view was last reset",
              steps > 0 ? "right" : "left", head.pose.position.x, head.pose.position.y,
              head.pose.position.z, view_turn * 57.29578f);
+}
+
+void Runtime::TurnViewBy(float right) {
+    if (right == 0.0f || !std::isfinite(right)) {
+        return;
+    }
+    std::scoped_lock lock{mutex};
+    if (!seat_valid || !host_head.tracked) {
+        return;
+    }
+    // As TurnView, but the seat before is turned along with it: a recentre's blend that is
+    // under way goes on from where it would have been, and there is no blend of its own.
+    const float left = -right;
+    const Quat turn = FromAxisAngle({0.0f, 1.0f, 0.0f}, left);
+    const Quat seat_turn = Conjugate(turn);
+    const Vec3& at = host_head.pose.position;
+    const auto turn_seat = [&](Vec3& position, Quat& yaw) {
+        const Vec3 from_seat =
+            Rotate(seat_turn, {at.x - position.x, at.y - position.y, at.z - position.z});
+        position = {at.x - from_seat.x, at.y - from_seat.y, at.z - from_seat.z};
+        yaw = Normalize(Multiply(seat_turn, yaw));
+    };
+    turn_seat(seat_position, seat_yaw);
+    turn_seat(previous_seat_position, previous_seat_yaw);
+    view_turn += left;
+    PlaceHead();
+    if (pad_attitude_valid) {
+        pad_attitude = Normalize(Multiply(turn, pad_attitude));
+    }
+    if (!pad_position_tracked) {
+        pad.pose.orientation =
+            pad_attitude_valid ? pad_attitude : Normalize(Multiply(turn, pad.pose.orientation));
+        ++pad.sequence;
+    }
+    pad_seen_offset = Rotate(turn, pad_seen_offset);
+}
+
+namespace {
+std::atomic<bool> g_menu_open{false};
+} // namespace
+
+bool MenuOpen() {
+    return g_menu_open.load(std::memory_order_relaxed);
+}
+
+void SetMenuOpen(bool open) {
+    g_menu_open.store(open, std::memory_order_relaxed);
 }
 
 void Runtime::RequestRecenter() {

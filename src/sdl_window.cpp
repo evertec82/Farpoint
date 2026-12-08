@@ -22,6 +22,7 @@
 #include "core/libraries/pad/pad.h"
 #include "core/libraries/system/userservice.h"
 #include "core/user_settings.h"
+#include "core/vr/vr_runtime.h"
 #include "imgui/friends_layer.h"
 #include "imgui/renderer/imgui_core.h"
 #include "input/controller.h"
@@ -380,6 +381,14 @@ Uint32 wheelOffCallback(void* og_event, Uint32 timer_id, Uint32 interval) {
 
 void WindowSDL::OnKeyboardMouseInput(const SDL_Event* event) {
     using Libraries::Pad::OrbisPadButtonDataOffset;
+
+    // The left and right arrows work the headset's menu while it is open (see
+    // Core::Vr::MenuOpen): the title is not to take them for its own as well. (Only presses:
+    // letting go of one pressed before the menu opened still reaches it.)
+    if (event->type == SDL_EVENT_KEY_DOWN &&
+        (event->key.key == SDLK_LEFT || event->key.key == SDLK_RIGHT) && Core::Vr::MenuOpen()) {
+        return;
+    }
 
     // get the event's id, if it's keyup or keydown
     const bool input_down = event->type == SDL_EVENT_KEY_DOWN ||

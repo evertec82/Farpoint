@@ -12,6 +12,8 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
+#include <fstream>
 #include <mutex>
 #include <thread>
 
@@ -23,12 +25,15 @@
 #include <unknwn.h>
 
 #include <SDL3/SDL_events.h>
+#include <nlohmann/json.hpp>
 
 #include "common/logging/log.h"
+#include "common/path_util.h"
 #include "common/polyfill_thread.h"
 #include "common/singleton.h"
 #include "common/thread.h"
 #include "core/vr/late_frame_wait.h"
+#include "core/vr/menu_panel.h"
 #include "core/vr/openxr_host.h"
 #include "core/libraries/kernel/time.h"
 #include "core/libraries/move/move.h"
@@ -394,6 +399,28 @@ struct OpenXrHost::Impl {
     std::array<vk::CommandBuffer, NumCommandBuffers> command_buffers;
     std::array<vk::Fence, NumCommandBuffers> fences;
     u32 next_command_buffer{};
+
+    // The smooth turning speed and its menu (Insert; see UpdateTurnMenu). The menu is a quad
+    // layer of its own before the eyes, drawn on the CPU.
+    int turn_percent{MenuPanel::GamePercent};
+    bool turn_loaded{};
+    Clock::time_point turn_before;
+    bool turn_before_valid{};
+    bool menu_open{};
+    bool menu_dirty{true};
+    bool menu_uploaded{};
+    bool menu_failed{};
+    std::array<bool, 3> menu_keys{}; // Insert, left arrow, right arrow
+    Clock::time_point menu_repeat_at;
+    XrSwapchain menu_swapchain{XR_NULL_HANDLE};
+    std::vector<XrSwapchainImageVulkanKHR> menu_images;
+    vk::Format menu_format{vk::Format::eUndefined};
+    vk::Buffer menu_buffer;
+    vk::DeviceMemory menu_memory;
+    void* menu_mapped{};
+    vk::CommandBuffer menu_cmdbuf;
+    vk::Fence menu_fence;
+    std::vector<u8> menu_pixels;
 
     // The title's frames on their way here.
     std::mutex slot_mutex;
@@ -1416,11 +1443,14 @@ struct OpenXrHost::Impl {
             g_crouch_drop.store(drop, std::memory_order_relaxed);
             look_y = 0.0f;
         }
+        // The title turns the player with the right stick, at the speed chosen in the menu
+        // (see SmoothTurn).
+        const float turn_x = gamepad_layout ? SmoothTurn(finger.x) : finger.x;
         // A stick pushed away from the player says +1 here, and 0 on a gamepad.
         const std::array<int, 6> axes{
             axis(steer.x),
             axis(-steer.y),
-            gamepad_layout ? axis(finger.x) : 128,
+            gamepad_layout ? axis(turn_x) : 128,
             gamepad_layout ? axis(-look_y) : 128,
             trigger(left_trigger),
             trigger(right_trigger),
@@ -1593,6 +1623,394 @@ struct OpenXrHost::Impl {
         return true;
     }
 
+    // --- smooth turning speed ----------------------------------------------------------------
+
+    static std::filesystem::path TurnSpeedPath() {
+        return Common::FS::GetUserPath(Common::FS::PathType::UserDir) / "vr_turn_speed.json";
+    }
+
+    void LoadTurnSpeed() {
+        turn_loaded = true;
+        if (std::ifstream file{TurnSpeedPath()}; file) {
+            const auto json = nlohmann::json::parse(file, nullptr, false);
+            if (const auto it = json.is_object() ? json.find("percent") : json.end();
+                it != json.end() && it->is_number()) {
+                const int percent = it->get<int>();
+                turn_percent = std::clamp(
+                    (percent + MenuPanel::StepPercent / 2) / MenuPanel::StepPercent *
+                        MenuPanel::StepPercent,
+                    MenuPanel::MinPercent, MenuPanel::MaxPercent);
+            }
+        }
+        LOG_INFO(Core_Vr,
+                 "Smooth turning: {}% of the game's own speed (Insert opens the menu, the left "
+                 "and right arrows change it)",
+                 turn_percent);
+    }
+
+    void SaveTurnSpeed() const {
+        std::ofstream file{TurnSpeedPath()};
+        file << nlohmann::json{{"percent", turn_percent}}.dump() << "\n";
+    }
+
+    /// What the title is told of the right stick's left and right, for the speed chosen in the
+    /// menu. The title turns the player with it as fast as it is pushed, past a dead zone of
+    /// its own. Slower: the push past that dead zone is cut down in proportion. Faster: the
+    /// stick goes to the title as it is, and the seat is turned by the rest (Runtime::
+    /// TurnViewBy), at the title's speed times what it is short of. SHADPS4_XR_TURN_DEADZONE
+    /// (0.25, the engine's standard) and SHADPS4_XR_GAME_TURN_RATE (degrees a second with the
+    /// stick all the way over; an estimate) are what is assumed of the title.
+    float SmoothTurn(float stick) {
+        static const float dead_zone =
+            std::clamp(EnvFloat("SHADPS4_XR_TURN_DEADZONE", 0.25f), 0.0f, 0.9f);
+        static const float game_rate =
+            std::clamp(EnvFloat("SHADPS4_XR_GAME_TURN_RATE", 120.0f), 10.0f, 720.0f) /
+            57.29578f;
+        const auto now = Clock::now();
+        const float elapsed =
+            turn_before_valid
+                ? std::clamp(std::chrono::duration<float>(now - turn_before).count(), 0.0f, 0.05f)
+                : 0.0f;
+        turn_before = now;
+        turn_before_valid = true;
+        if (!turn_loaded) {
+            LoadTurnSpeed();
+        }
+        const float size = std::min(std::abs(stick), 1.0f);
+        if (turn_percent == MenuPanel::GamePercent || size <= dead_zone) {
+            return stick;
+        }
+        const float sign = stick < 0.0f ? -1.0f : 1.0f;
+        const float speed = static_cast<float>(turn_percent) / 100.0f;
+        if (speed < 1.0f) {
+            return sign * (dead_zone + speed * (size - dead_zone));
+        }
+        const float share = (size - dead_zone) / (1.0f - dead_zone);
+        Runtime::Instance().TurnViewBy(sign * (speed - 1.0f) * game_rate * share * elapsed);
+        return stick;
+    }
+
+    /// Insert opens and closes the menu, the left and right arrows change the speed while it
+    /// is open (held, they go on changing it). SHADPS4_XR_TURN_MENU=0: no menu, and the
+    /// title's own speed.
+    void UpdateTurnMenu() {
+        static const bool enabled = [] {
+            const bool on = EnvFlag("SHADPS4_XR_TURN_MENU", true);
+            if (!on) {
+                LOG_INFO(Core_Vr, "Smooth turning: the game's own speed, no menu");
+            }
+            return on;
+        }();
+        if (!enabled) {
+            return;
+        }
+        if (!turn_loaded) {
+            LoadTurnSpeed();
+        }
+        const auto down = [](int key) { return (GetAsyncKeyState(key) & 0x8000) != 0; };
+        const bool insert = down(VK_INSERT);
+        const bool left = down(VK_LEFT);
+        const bool right = down(VK_RIGHT);
+        if (insert && !menu_keys[0]) {
+            menu_open = !menu_open;
+            SetMenuOpen(menu_open);
+            menu_dirty = true;
+            LOG_INFO(Core_Vr, "Smooth turning menu {}: {}%", menu_open ? "open" : "closed",
+                     turn_percent);
+            if (!menu_open) {
+                SaveTurnSpeed();
+            }
+        }
+        if (menu_open) {
+            const auto now = Clock::now();
+            int step = 0;
+            if (right && !menu_keys[2]) {
+                step = 1;
+                menu_repeat_at = now + std::chrono::milliseconds{400};
+            } else if (left && !menu_keys[1]) {
+                step = -1;
+                menu_repeat_at = now + std::chrono::milliseconds{400};
+            } else if (left != right && now >= menu_repeat_at) {
+                step = right ? 1 : -1;
+                menu_repeat_at = now + std::chrono::milliseconds{90};
+            }
+            const int wanted = std::clamp(turn_percent + step * MenuPanel::StepPercent,
+                                          MenuPanel::MinPercent, MenuPanel::MaxPercent);
+            if (wanted != turn_percent) {
+                turn_percent = wanted;
+                menu_dirty = true;
+                SaveTurnSpeed();
+            }
+            if (menu_dirty) {
+                UploadMenu();
+            }
+        }
+        menu_keys = {insert, left, right};
+    }
+
+    bool CreateMenuResources() {
+        if (menu_failed || session == XR_NULL_HANDLE || !command_pool) {
+            return false;
+        }
+        const vk::Device device = graphics.device;
+        if (!menu_buffer) {
+            constexpr vk::DeviceSize Size =
+                static_cast<vk::DeviceSize>(MenuPanel::Width) * MenuPanel::Height * 4;
+            const auto [buffer_result, buffer] = device.createBuffer(vk::BufferCreateInfo{
+                .size = Size,
+                .usage = vk::BufferUsageFlagBits::eTransferSrc,
+                .sharingMode = vk::SharingMode::eExclusive,
+            });
+            if (buffer_result != vk::Result::eSuccess) {
+                menu_failed = true;
+                return false;
+            }
+            const vk::MemoryRequirements needs = device.getBufferMemoryRequirements(buffer);
+            const vk::PhysicalDeviceMemoryProperties properties =
+                graphics.physical_device.getMemoryProperties();
+            constexpr vk::MemoryPropertyFlags Wanted =
+                vk::MemoryPropertyFlagBits::eHostVisible | vk::MemoryPropertyFlagBits::eHostCoherent;
+            u32 type = properties.memoryTypeCount;
+            for (u32 i = 0; i < properties.memoryTypeCount; ++i) {
+                if ((needs.memoryTypeBits & (1u << i)) != 0 &&
+                    (properties.memoryTypes[i].propertyFlags & Wanted) == Wanted) {
+                    type = i;
+                    break;
+                }
+            }
+            vk::DeviceMemory memory;
+            void* mapped = nullptr;
+            bool ok = type < properties.memoryTypeCount;
+            if (ok) {
+                const auto [memory_result, allocated] = device.allocateMemory(
+                    vk::MemoryAllocateInfo{.allocationSize = needs.size, .memoryTypeIndex = type});
+                ok = memory_result == vk::Result::eSuccess;
+                memory = allocated;
+            }
+            ok = ok && device.bindBufferMemory(buffer, memory, 0) == vk::Result::eSuccess;
+            if (ok) {
+                const auto [map_result, pointer] = device.mapMemory(memory, 0, Size);
+                ok = map_result == vk::Result::eSuccess;
+                mapped = pointer;
+            }
+            vk::CommandBuffer cmdbuf;
+            if (ok) {
+                const vk::CommandBufferAllocateInfo allocate_info = {
+                    .commandPool = command_pool,
+                    .level = vk::CommandBufferLevel::ePrimary,
+                    .commandBufferCount = 1,
+                };
+                ok = device.allocateCommandBuffers(&allocate_info, &cmdbuf) == vk::Result::eSuccess;
+            }
+            vk::Fence fence;
+            if (ok) {
+                const auto [fence_result, created] = device.createFence(
+                    vk::FenceCreateInfo{.flags = vk::FenceCreateFlagBits::eSignaled});
+                ok = fence_result == vk::Result::eSuccess;
+                fence = created;
+            }
+            if (!ok) {
+                LOG_ERROR(Core_Vr, "No memory for the smooth turning menu: it is not shown");
+                device.destroyBuffer(buffer);
+                if (memory) {
+                    device.freeMemory(memory);
+                }
+                menu_failed = true;
+                return false;
+            }
+            menu_buffer = buffer;
+            menu_memory = memory;
+            menu_mapped = mapped;
+            menu_cmdbuf = cmdbuf;
+            menu_fence = fence;
+        }
+        if (menu_swapchain != XR_NULL_HANDLE) {
+            return true;
+        }
+        uint32_t count = 0;
+        xrEnumerateSwapchainFormats(session, 0, &count, nullptr);
+        std::vector<int64_t> formats(count);
+        xrEnumerateSwapchainFormats(session, count, &count, formats.data());
+        menu_format = vk::Format::eUndefined;
+        for (const vk::Format wanted : {vk::Format::eR8G8B8A8Srgb, vk::Format::eB8G8R8A8Srgb}) {
+            if (std::ranges::find(formats, static_cast<int64_t>(wanted)) != formats.end()) {
+                menu_format = wanted;
+                break;
+            }
+        }
+        if (menu_format == vk::Format::eUndefined) {
+            LOG_ERROR(Core_Vr, "No picture format for the smooth turning menu: it is not shown");
+            menu_failed = true;
+            return false;
+        }
+        XrSwapchainCreateInfo info{XR_TYPE_SWAPCHAIN_CREATE_INFO};
+        info.usageFlags = XR_SWAPCHAIN_USAGE_COLOR_ATTACHMENT_BIT |
+                          XR_SWAPCHAIN_USAGE_SAMPLED_BIT | XR_SWAPCHAIN_USAGE_TRANSFER_DST_BIT;
+        info.format = static_cast<int64_t>(menu_format);
+        info.sampleCount = 1;
+        info.width = MenuPanel::Width;
+        info.height = MenuPanel::Height;
+        info.faceCount = 1;
+        info.arraySize = 1;
+        info.mipCount = 1;
+        XrResult result;
+        {
+            std::scoped_lock lock{QueueMutex()};
+            result = xrCreateSwapchain(session, &info, &menu_swapchain);
+            if (XR_SUCCEEDED(result)) {
+                uint32_t image_count = 0;
+                xrEnumerateSwapchainImages(menu_swapchain, 0, &image_count, nullptr);
+                menu_images.assign(image_count, {XR_TYPE_SWAPCHAIN_IMAGE_VULKAN_KHR});
+                result = xrEnumerateSwapchainImages(
+                    menu_swapchain, image_count, &image_count,
+                    reinterpret_cast<XrSwapchainImageBaseHeader*>(menu_images.data()));
+            }
+        }
+        if (XR_FAILED(result)) {
+            LOG_ERROR(Core_Vr, "The headset's runtime gave no images for the smooth turning "
+                               "menu: {}", ResultText(instance, result));
+            DestroyMenuSwapchain();
+            menu_failed = true;
+            return false;
+        }
+        return true;
+    }
+
+    void DestroyMenuSwapchain() {
+        if (menu_fence) {
+            (void)graphics.device.waitForFences(menu_fence, true, 1'000'000'000);
+        }
+        if (menu_swapchain != XR_NULL_HANDLE) {
+            std::scoped_lock lock{QueueMutex()};
+            xrDestroySwapchain(menu_swapchain);
+            menu_swapchain = XR_NULL_HANDLE;
+        }
+        menu_images.clear();
+        menu_uploaded = false;
+        menu_dirty = true;
+    }
+
+    /// Draws the menu and copies it into the next image of its swapchain.
+    void UploadMenu() {
+        if (!CreateMenuResources()) {
+            return;
+        }
+        const vk::Device device = graphics.device;
+        if (device.waitForFences(menu_fence, true, 1'000'000'000) != vk::Result::eSuccess) {
+            return;
+        }
+        MenuPanel::Draw(menu_pixels, turn_percent, menu_format == vk::Format::eB8G8R8A8Srgb);
+        std::memcpy(menu_mapped, menu_pixels.data(), menu_pixels.size());
+
+        uint32_t image_index = 0;
+        XrResult result;
+        {
+            std::scoped_lock lock{QueueMutex()};
+            XrSwapchainImageAcquireInfo acquire{XR_TYPE_SWAPCHAIN_IMAGE_ACQUIRE_INFO};
+            result = xrAcquireSwapchainImage(menu_swapchain, &acquire, &image_index);
+        }
+        if (XR_FAILED(result)) {
+            LOG_WARNING(Core_Vr, "Smooth turning menu: xrAcquireSwapchainImage {}",
+                        ResultText(instance, result));
+            return;
+        }
+        XrSwapchainImageWaitInfo wait{XR_TYPE_SWAPCHAIN_IMAGE_WAIT_INFO};
+        wait.timeout = XR_INFINITE_DURATION;
+        result = xrWaitSwapchainImage(menu_swapchain, &wait);
+        const vk::Image target{menu_images[image_index].image};
+
+        constexpr vk::ImageSubresourceRange Color = {
+            .aspectMask = vk::ImageAspectFlagBits::eColor,
+            .levelCount = 1,
+            .layerCount = 1,
+        };
+        (void)menu_cmdbuf.reset();
+        (void)menu_cmdbuf.begin(vk::CommandBufferBeginInfo{
+            .flags = vk::CommandBufferUsageFlagBits::eOneTimeSubmit,
+        });
+        // (All of it is drawn anew: what was in the image does not matter.)
+        const vk::ImageMemoryBarrier2 before{
+            .srcStageMask = vk::PipelineStageFlagBits2::eAllCommands,
+            .srcAccessMask = vk::AccessFlagBits2::eNone,
+            .dstStageMask = vk::PipelineStageFlagBits2::eTransfer,
+            .dstAccessMask = vk::AccessFlagBits2::eTransferWrite,
+            .oldLayout = vk::ImageLayout::eUndefined,
+            .newLayout = vk::ImageLayout::eTransferDstOptimal,
+            .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+            .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+            .image = target,
+            .subresourceRange = Color,
+        };
+        menu_cmdbuf.pipelineBarrier2(vk::DependencyInfo{
+            .imageMemoryBarrierCount = 1,
+            .pImageMemoryBarriers = &before,
+        });
+        menu_cmdbuf.copyBufferToImage(
+            menu_buffer, target, vk::ImageLayout::eTransferDstOptimal,
+            vk::BufferImageCopy{
+                .imageSubresource =
+                    {
+                        .aspectMask = vk::ImageAspectFlagBits::eColor,
+                        .layerCount = 1,
+                    },
+                .imageExtent = {static_cast<u32>(MenuPanel::Width),
+                                static_cast<u32>(MenuPanel::Height), 1},
+            });
+        // The runtime wants its images back as colour attachments.
+        const vk::ImageMemoryBarrier2 after{
+            .srcStageMask = vk::PipelineStageFlagBits2::eTransfer,
+            .srcAccessMask = vk::AccessFlagBits2::eTransferWrite,
+            .dstStageMask = vk::PipelineStageFlagBits2::eAllCommands,
+            .dstAccessMask = vk::AccessFlagBits2::eColorAttachmentRead |
+                             vk::AccessFlagBits2::eShaderRead,
+            .oldLayout = vk::ImageLayout::eTransferDstOptimal,
+            .newLayout = vk::ImageLayout::eColorAttachmentOptimal,
+            .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+            .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+            .image = target,
+            .subresourceRange = Color,
+        };
+        menu_cmdbuf.pipelineBarrier2(vk::DependencyInfo{
+            .imageMemoryBarrierCount = 1,
+            .pImageMemoryBarriers = &after,
+        });
+        (void)menu_cmdbuf.end();
+        (void)device.resetFences(menu_fence);
+        bool submitted;
+        {
+            std::scoped_lock lock{QueueMutex()};
+            const vk::SubmitInfo submit_info = {
+                .commandBufferCount = 1,
+                .pCommandBuffers = &menu_cmdbuf,
+            };
+            submitted = graphics.queue.submit(submit_info, menu_fence) == vk::Result::eSuccess;
+            XrSwapchainImageReleaseInfo release{XR_TYPE_SWAPCHAIN_IMAGE_RELEASE_INFO};
+            result = xrReleaseSwapchainImage(menu_swapchain, &release);
+        }
+        if (submitted && XR_SUCCEEDED(result)) {
+            menu_uploaded = true;
+            menu_dirty = false;
+        }
+    }
+
+    /// The menu as a layer, a metre before the eyes and a little below where they look, if it
+    /// is open and drawn.
+    bool FillMenu(XrCompositionLayerQuad& layer) const {
+        if (!menu_open || !menu_uploaded || menu_swapchain == XR_NULL_HANDLE ||
+            view_space == XR_NULL_HANDLE) {
+            return false;
+        }
+        layer.layerFlags = XR_COMPOSITION_LAYER_BLEND_TEXTURE_SOURCE_ALPHA_BIT;
+        layer.space = view_space;
+        layer.eyeVisibility = XR_EYE_VISIBILITY_BOTH;
+        layer.subImage.swapchain = menu_swapchain;
+        layer.subImage.imageRect = {{0, 0}, {MenuPanel::Width, MenuPanel::Height}};
+        layer.subImage.imageArrayIndex = 0;
+        layer.pose = {{0.0f, 0.0f, 0.0f, 1.0f}, {0.0f, -0.12f, -1.0f}};
+        layer.size = {0.56f, 0.56f * MenuPanel::Height / MenuPanel::Width};
+        return true;
+    }
+
     void DestroySwapchain() {
         if (swapchain != XR_NULL_HANDLE) {
             std::scoped_lock lock{QueueMutex()};
@@ -1623,6 +2041,7 @@ struct OpenXrHost::Impl {
             (void)graphics.device.waitForFences(fences, true, 1'000'000'000);
         }
         DestroySwapchain();
+        DestroyMenuSwapchain();
         if (instance != XR_NULL_HANDLE) {
             const auto destroy_hand_tracker =
                 GetFunction<PFN_xrDestroyHandTrackerEXT>(instance, "xrDestroyHandTrackerEXT");
@@ -1934,6 +2353,7 @@ struct OpenXrHost::Impl {
                 static_cast<XrTime>(std::clamp(predict_ms, 0.0f, 80.0f) * 1e6f);
             UpdateHead(pose_time);
             UpdateControllers(pose_time);
+            UpdateTurnMenu();
             AskAudioDevicesIfDue();
             UpdatePad(pose_time);
 
@@ -1986,13 +2406,18 @@ struct OpenXrHost::Impl {
             XrCompositionLayerProjectionView views[2]{{XR_TYPE_COMPOSITION_LAYER_PROJECTION_VIEW},
                                                       {XR_TYPE_COMPOSITION_LAYER_PROJECTION_VIEW}};
             XrCompositionLayerProjection projection{XR_TYPE_COMPOSITION_LAYER_PROJECTION};
-            const XrCompositionLayerBaseHeader* layers[1]{};
+            XrCompositionLayerQuad menu_layer{XR_TYPE_COMPOSITION_LAYER_QUAD};
+            const XrCompositionLayerBaseHeader* layers[2]{};
             uint32_t layer_count = 0;
             if (frame_state.shouldRender == XR_TRUE && have_frame &&
                 swapchain != XR_NULL_HANDLE) {
                 FillProjection(views, projection);
                 layers[layer_count++] =
                     reinterpret_cast<const XrCompositionLayerBaseHeader*>(&projection);
+            }
+            if (frame_state.shouldRender == XR_TRUE && FillMenu(menu_layer)) {
+                layers[layer_count++] =
+                    reinterpret_cast<const XrCompositionLayerBaseHeader*>(&menu_layer);
             }
 
             XrFrameEndInfo end{XR_TYPE_FRAME_END_INFO};
