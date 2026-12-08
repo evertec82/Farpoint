@@ -349,6 +349,7 @@ struct Eye {
     float clip_worst{};
     u32 total_frames{};
     u32 dumps{};
+    u32 dump_seen{};
 };
 static Eye g_eyes[2]; // GPU thread only
 static int g_tonemap_eye = -1;
@@ -375,7 +376,6 @@ static u32 g_frame_depth_pitch{};
 static u32 g_frame_depth_height{};
 static u32 g_frame_depth_format{};
 static Clock::time_point g_period = Clock::now();
-static u32 g_dump_seen{};
 
 static bool Enabled() {
     static const bool on = [] {
@@ -511,12 +511,10 @@ static void EndEyeFrame(int eye) {
     e.clip_sum += off;
     e.clip_worst = std::max(e.clip_worst, off);
     const u32 requests = Common::g_view_dump_requests.load(std::memory_order_relaxed);
-    if (e.total_frames == 600 || (requests != g_dump_seen && e.dumps < 64)) {
+    if (e.total_frames == 600 || (requests != e.dump_seen && e.dumps < 64)) {
         Dump(eye, e);
         ++e.dumps;
-        if (eye == 1) {
-            g_dump_seen = requests;
-        }
+        e.dump_seen = requests;
     }
     e.previous = e.current;
     e.have_previous = true;
@@ -595,6 +593,153 @@ static void OnTexture(const AmdGpu::Image& tsharp) {
                             static_cast<u32>(tsharp.data_format),
                             static_cast<u32>(tsharp.num_format),
                             static_cast<u32>(tsharp.tiling_index)});
+}
+
+// Binding trace (patch 68). For the draws that are known to read the View buffer in an eye's
+// viewport, every buffer the shaders are given is listed once a second for each shader and eye,
+// with where in it the eye's viewport size (width, height as two floats) is found: that is
+// ViewSizeAndInvSize, 0x770 into the View buffer, and tells where the buffer is and from which
+// offset. The FXAA draw and the tone mapper are listed as well. SHADPS4_DLSS_TRACE=0: off.
+constexpr u64 TracedPs[] = {
+    0xf2b416ea8eae812bull, // FShadowProjectionForwardPS3false
+    0x7186f8a64cf56b00ull, // FDownsampleSceneDepthPS2
+    0x7d7de9496e9b3bdaull, // FHZBTestPS
+    0x7b148ac6ac511901ull, // tone mapper PS14
+    0x9dc4c239158febc1ull, // tone mapper PS8
+    0xe1028ad4c71cdd15ull, // FXAA
+};
+static bool g_trace_draw = false;
+static float g_trace_width = 0.0f;
+static float g_trace_height = 0.0f;
+static std::unordered_map<u64, Clock::time_point> g_trace_seen;
+static u32 g_trace_lines = 0;
+
+static bool TraceEnabled() {
+    static const bool on = [] {
+        const char* value = std::getenv("SHADPS4_DLSS_TRACE");
+        return value == nullptr || value[0] != '0';
+    }();
+    return on;
+}
+
+/// Where in `bytes` the pair (width, height) is, as offsets (at most eight).
+static std::string FindSize(const u8* bytes, u64 size) {
+    std::string found;
+    u32 count = 0;
+    const u64 end = std::min<u64>(size, 0x10000);
+    for (u64 offset = 0; offset + 8 <= end && count < 8; offset += 4) {
+        if (Float(bytes, static_cast<u32>(offset)) == g_trace_width &&
+            Float(bytes, static_cast<u32>(offset) + 4) == g_trace_height) {
+            found += fmt::format(" {:#x}", offset);
+            ++count;
+        }
+    }
+    return found.empty() ? std::string{" none"} : found;
+}
+
+/// Whether `size` bytes at `address` are mapped and readable by the CPU. (Unmapped ones are
+/// logged as such by the memory manager.)
+static bool Readable(Core::MemoryManager* memory, VAddr address, u64 size) {
+    void* start = nullptr;
+    void* end = nullptr;
+    u32 protection = 0;
+    if (memory->QueryProtection(address, &start, &end, &protection) != 0) {
+        return false;
+    }
+    constexpr u32 CpuRead = 1;
+    return (protection & CpuRead) != 0 && std::bit_cast<VAddr>(end) >= address + size;
+}
+
+static void TraceStage(const Shader::Info* stage, Core::MemoryManager* memory) {
+    if (stage == nullptr) {
+        return;
+    }
+    // The user data (registers the shader starts with): any pair that points to mapped memory
+    // holding the viewport size is listed with where.
+    std::string pointers;
+    for (size_t i = 0; i + 1 < stage->user_data.size(); ++i) {
+        const VAddr pointer = static_cast<VAddr>(stage->user_data[i]) |
+                              static_cast<VAddr>(stage->user_data[i + 1]) << 32;
+        if (pointer < 0x100000000ull || pointer >= 0x10000000000ull || (pointer & 3) != 0 ||
+            !memory->IsValidGpuMapping(pointer, 0x1000) || !Readable(memory, pointer, 0x1000)) {
+            continue;
+        }
+        const std::string found = FindSize(std::bit_cast<const u8*>(pointer), 0x1000);
+        if (found != " none") {
+            pointers += fmt::format(" [s{}:s{} = {:#x}: at{}]", i, i + 1, pointer, found);
+        }
+    }
+    ++g_trace_lines;
+    LOG_INFO(Render_Vulkan,
+             "DLSS trace:   stage {:#x}: {} buffers, {} images, reads memory through pointers: "
+             "{}, user data {} dwords, flattened {} dwords; pointers to the viewport size:{}",
+             stage->pgm_hash, stage->buffers.size(), stage->images.size(), stage->uses_dma,
+             stage->user_data.size(), stage->flattened_ud_buf.size(),
+             pointers.empty() ? std::string{" none"} : pointers);
+}
+
+/// Before the draw's resources are bound: is it one to trace?
+static void TraceDraw(const AmdGpu::Regs& regs, const GraphicsPipeline* pipeline,
+                      Core::MemoryManager* memory) {
+    g_trace_draw = false;
+    if (!TraceEnabled() || g_trace_lines >= 20000) {
+        return;
+    }
+    const auto stages = pipeline->GetStages();
+    const Shader::Info* vs = stages[u32(Shader::SwStage::Vertex)];
+    const Shader::Info* fs = stages[u32(Shader::SwStage::Fragment)];
+    const u64 hash = fs != nullptr ? fs->pgm_hash : 0;
+    if (std::find(std::begin(TracedPs), std::end(TracedPs), hash) == std::end(TracedPs)) {
+        return;
+    }
+    const float half = std::abs(regs.viewports[0].xscale);
+    const float left = regs.viewports[0].xoffset - half;
+    const int eye = left > 1.0f ? 1 : 0;
+    const u64 key = hash ^ (static_cast<u64>(eye) << 63);
+    const auto now = Clock::now();
+    auto [it, inserted] = g_trace_seen.try_emplace(key, now);
+    if (!inserted) {
+        if (now - it->second < std::chrono::seconds{1}) {
+            return;
+        }
+        it->second = now;
+    }
+    g_trace_draw = true;
+    g_trace_width = std::round(half * 2.0f);
+    g_trace_height = std::round(std::abs(regs.viewports[0].yscale) * 2.0f);
+    // (FXAA's viewport spans both eyes: the eye's size is looked for.)
+    if (hash == FxaaPs) {
+        g_trace_width = std::round(g_trace_width / 2.0f);
+    }
+    ++g_trace_lines;
+    LOG_INFO(Render_Vulkan,
+             "DLSS trace: draw vs {:#x} fs {:#x}, viewport {:.0f},{:.0f} {:.0f}x{:.0f} (eye {}), "
+             "target {:#x}, depth {:#x}",
+             vs != nullptr ? vs->pgm_hash : 0, hash, left,
+             regs.viewports[0].yoffset - std::abs(regs.viewports[0].yscale), half * 2.0f,
+             std::abs(regs.viewports[0].yscale) * 2.0f, eye == 0 ? "left" : "right",
+             regs.color_buffers[0].Address(),
+             regs.depth_buffer.DepthValid() ? regs.depth_buffer.DepthAddress() : 0);
+    TraceStage(vs, memory);
+    TraceStage(fs, memory);
+}
+
+/// A buffer of a traced draw. `address` 0: one the emulator makes (`kind` says which).
+static void TraceBuffer(const Shader::Info& stage, u32 index, const char* kind, VAddr address,
+                        u64 size, bool written, const u8* bytes) {
+    if (!g_trace_draw) {
+        return;
+    }
+    ++g_trace_lines;
+    LOG_INFO(Render_Vulkan,
+             "DLSS trace:   stage {:#x} buffer {} ({}): {:#x}, {:#x} bytes{}; viewport size "
+             "at{}",
+             stage.pgm_hash, index, kind, address, size, written ? ", written" : "",
+             bytes != nullptr ? FindSize(bytes, size) : std::string{" (not read)"});
+}
+
+static void TraceEnd() {
+    g_trace_draw = false;
 }
 } // namespace DlssProbe
 
@@ -985,6 +1130,7 @@ void Rasterizer::Draw(bool is_indexed, u32 index_offset) {
     }
     EyeCensus(regs, pipeline, regs.num_indices * regs.num_instances.NumInstances());
     DlssProbe::OnDraw(regs, pipeline);
+    DlssProbe::TraceDraw(regs, pipeline, memory);
     FrameCapture(regs, pipeline, regs.num_indices * regs.num_instances.NumInstances(),
                  is_indexed);
     if (const u32 skip = Common::g_skip_draws.load(std::memory_order_relaxed);
@@ -1000,6 +1146,7 @@ void Rasterizer::Draw(bool is_indexed, u32 index_offset) {
         return;
     }
     DlssProbe::OnResourcesBound();
+    DlssProbe::TraceEnd();
     const auto state = BeginRendering(pipeline);
 
     BindVertexBuffers(pipeline);
@@ -1660,7 +1807,9 @@ bool Rasterizer::IsComputeImageClear(const Pipeline* pipeline) {
 void Rasterizer::BindBuffers(const Shader::Info& stage, Shader::Backend::Bindings& binding,
                              Shader::PushData& push_data) {
     const u64 alignment = instance.StorageMinAlignment();
+    u32 trace_index = 0;
     for (const auto& desc : stage.buffers) {
+        const u32 buffer_index = trace_index++;
         const auto src_access =
             vk::AccessFlagBits2::eShaderRead |
             (desc.is_written ? vk::AccessFlagBits2::eShaderWrite : vk::AccessFlagBits2::eNone);
@@ -1674,6 +1823,9 @@ void Rasterizer::BindBuffers(const Shader::Info& stage, Shader::Backend::Binding
             } else if (desc.buffer_type == Shader::BufferType::Flatbuf) {
                 auto& vk_buffer = buffer_cache.GetStreamBuffer();
                 const u32 ubo_size = stage.flattened_ud_buf.size() * sizeof(u32);
+                DlssProbe::TraceBuffer(
+                    stage, buffer_index, "flattened user data", 0, ubo_size, false,
+                    reinterpret_cast<const u8*>(stage.flattened_ud_buf.data()));
                 const u64 offset =
                     vk_buffer.Copy(stage.flattened_ud_buf.data(), ubo_size, alignment);
                 buffer_infos.emplace_back(vk_buffer.Handle(), offset, ubo_size);
@@ -1697,6 +1849,8 @@ void Rasterizer::BindBuffers(const Shader::Info& stage, Shader::Backend::Binding
                     buffer_infos.emplace_back(vk_buffer.Handle(), offset, ubo_size);
                 }
             } else if (desc.buffer_type == Shader::BufferType::BdaPagetable) {
+                DlssProbe::TraceBuffer(stage, buffer_index, "pointer page table", 0, 0, false,
+                                       nullptr);
                 const auto* bda_buffer = buffer_cache.GetBdaPageTableBuffer();
                 buffer_infos.emplace_back(bda_buffer->Handle(), 0, bda_buffer->SizeBytes());
             } else if (desc.buffer_type == Shader::BufferType::FaultBuffer) {
@@ -1716,9 +1870,16 @@ void Rasterizer::BindBuffers(const Shader::Info& stage, Shader::Backend::Binding
         } else {
             const auto vsharp = desc.GetSharp(stage);
             if (vsharp.base_address == 0 || vsharp.GetSize() == 0) {
+                DlssProbe::TraceBuffer(stage, buffer_index, "null", vsharp.base_address,
+                                       vsharp.GetSize(), desc.is_written, nullptr);
                 buffer_infos.emplace_back(VK_NULL_HANDLE, 0, VK_WHOLE_SIZE);
             } else {
                 const u64 size = memory->ClampRangeSize(vsharp.base_address, vsharp.GetSize());
+                DlssProbe::TraceBuffer(
+                    stage, buffer_index, desc.is_formatted ? "formatted" : "guest",
+                    vsharp.base_address, size, desc.is_written,
+                    size == vsharp.GetSize() ? std::bit_cast<const u8*>(vsharp.base_address)
+                                             : nullptr);
                 if (size != vsharp.GetSize()) {
                     LOG_ERROR(Render, "Clamped size from {} to {} for stage {:#x}",
                               vsharp.GetSize(), size, stage.pgm_hash);
