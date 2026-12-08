@@ -1608,7 +1608,16 @@ void Rasterizer::BindTextures(const Shader::Info& stage, Shader::Backend::Bindin
                 }
                 sources.emplace_back(read.image_id, read.image_address);
             }
-            if (written.base_level + written.levels == written.image_levels && !sources.empty()) {
+            // The last face of the last level of the source cubes: the target's own level count
+            // grows with each level written (the texture cache remakes it), so it cannot tell.
+            u32 source_levels = 0;
+            for (const auto& source : sources) {
+                const auto& source_image = texture_cache.GetImage(source.first);
+                source_levels = std::max<u32>(source_levels, source_image.info.resources.levels);
+            }
+            const u32 faces = std::min<u32>(written.image_layers, 6);
+            if (!sources.empty() && written.base_level + 1 == source_levels &&
+                written.base_layer + written.layers == faces) {
                 ProbeWatch::g_pending_dump = ProbeWatch::SkyDump{
                     written.image_id, written.image_address, std::move(sources)};
                 ProbeWatch::g_sources.erase(written.image_address);
