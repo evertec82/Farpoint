@@ -327,7 +327,10 @@ namespace DlssProbe {
 using Clock = std::chrono::steady_clock;
 constexpr u64 FxaaPs = 0xe1028ad4c71cdd15ull;
 constexpr u64 TonemapPs[] = {0x7b148ac6ac511901ull, 0x9dc4c239158febc1ull};
-constexpr u32 ViewBytes = 0xEB0;
+// (The View buffer as bound is 0xE00 bytes long: the layout's fields past that, such as
+// InstancedView's, are not in it. Patch 68's trace: tone mapper PS8 and the shadow projection
+// bind it with the eye's size at 0x770.)
+constexpr u32 ViewBytes = 0xE00;
 constexpr u32 ViewFloats = ViewBytes / 4;
 
 struct Eye {
@@ -340,6 +343,7 @@ struct Eye {
     // This second.
     u32 frames{};
     u32 without_view{};
+    float inverse_worst{};
     u32 most_buffers{};
     u32 checked{};
     u32 matched{};
@@ -404,6 +408,12 @@ static void OnBuffer(VAddr address, u64 size) {
         std::abs(Float(bytes, 0x77C) * height - 1.0f) > 1e-3f || Float(bytes, 0x764) != 0.0f) {
         return;
     }
+    // An eye of the two-eye target: half its width (BufferSizeAndInvSize at 0x780) and all of
+    // its height. (Other views, of smaller pictures inside the same target, are not.)
+    if (std::abs(Float(bytes, 0x780) - 2.0f * width) > 1.0f ||
+        std::abs(Float(bytes, 0x784) - height) > 1.0f) {
+        return;
+    }
     const float left = Float(bytes, 0x760);
     const int eye = left == 0.0f ? 0 : std::abs(left - width) < 0.5f ? 1 : -1;
     if (eye < 0) {
@@ -454,15 +464,17 @@ static void Report() {
                  "{:.4f} {:.4f} {:.4f} | {:.4f} {:.4f} {:.5f} {:.4f} | {:.4f} {:.4f} {:.5f} "
                  "{:.4f}]; TemporalAAParams {:.4f} {:.4f} {:.4f} {:.4f}; StereoPassIndex {:#x}; "
                  "last frame's matrices: {} of {} agree (worst {:.1e} world, {:.1e} "
-                 "translated); ClipToPrevClip off identity: mean {:.1e}, worst {:.1e}",
+                 "translated); ClipToPrevClip off identity: mean {:.1e}, worst {:.1e}; "
+                 "ViewToClip x ClipToView off identity: worst {:.1e}",
                  eye == 0 ? "left" : "right", e.frames, e.without_view, e.most_buffers,
                  v[0x770 / 4], v[0x774 / 4], v[0x760 / 4], p[0], p[1], p[2], p[3], p[4], p[5],
                  p[6], p[7], p[8], p[9], p[10], p[11], p[12], p[13], p[14], p[15], taa[0],
                  taa[1], taa[2], taa[3], stereo_raw, e.matched, e.checked, e.worst_world,
-                 e.worst_translated, e.frames != 0 ? e.clip_sum / e.frames : 0.0,
-                 e.clip_worst);
+                 e.worst_translated,
+                 e.frames > e.without_view ? e.clip_sum / (e.frames - e.without_view) : 0.0,
+                 e.clip_worst, e.inverse_worst);
         e.frames = e.without_view = e.most_buffers = e.checked = e.matched = 0;
-        e.worst_world = e.worst_translated = e.clip_worst = 0.0f;
+        e.worst_world = e.worst_translated = e.clip_worst = e.inverse_worst = 0.0f;
         e.clip_sum = 0.0;
     }
     std::string reads;
@@ -504,6 +516,22 @@ static void EndEyeFrame(int eye) {
         e.worst_translated = std::max(e.worst_translated, translated);
     }
     static constexpr float Identity[16] = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1};
+    // ViewToClip (0x180) times ClipToView (0x1C0): identity if the two are what they say.
+    {
+        const float* a = now + 0x180 / 4;
+        const float* b = now + 0x1C0 / 4;
+        float worst = 0.0f;
+        for (int row = 0; row < 4; ++row) {
+            for (int column = 0; column < 4; ++column) {
+                float sum = 0.0f;
+                for (int k = 0; k < 4; ++k) {
+                    sum += a[row * 4 + k] * b[k * 4 + column];
+                }
+                worst = std::max(worst, std::abs(sum - Identity[row * 4 + column]));
+            }
+        }
+        e.inverse_worst = std::max(e.inverse_worst, worst);
+    }
     float off = 0.0f;
     for (int i = 0; i < 16; ++i) {
         off = std::max(off, std::abs(now[0x6E0 / 4 + i] - Identity[i]));
@@ -599,7 +627,8 @@ static void OnTexture(const AmdGpu::Image& tsharp) {
 // viewport, every buffer the shaders are given is listed once a second for each shader and eye,
 // with where in it the eye's viewport size (width, height as two floats) is found: that is
 // ViewSizeAndInvSize, 0x770 into the View buffer, and tells where the buffer is and from which
-// offset. The FXAA draw and the tone mapper are listed as well. SHADPS4_DLSS_TRACE=0: off.
+// offset. The FXAA draw and the tone mapper are listed as well. Off unless SHADPS4_DLSS_TRACE=1
+// (its answer is in: see ViewBytes).
 constexpr u64 TracedPs[] = {
     0xf2b416ea8eae812bull, // FShadowProjectionForwardPS3false
     0x7186f8a64cf56b00ull, // FDownsampleSceneDepthPS2
@@ -617,7 +646,7 @@ static u32 g_trace_lines = 0;
 static bool TraceEnabled() {
     static const bool on = [] {
         const char* value = std::getenv("SHADPS4_DLSS_TRACE");
-        return value == nullptr || value[0] != '0';
+        return value != nullptr && value[0] == '1';
     }();
     return on;
 }
