@@ -6,6 +6,7 @@
 #include <mutex>
 #include <vector>
 #include <cstdlib>
+#include <cstring>
 #include <set>
 #include <string_view>
 #include <tuple>
@@ -46,6 +47,11 @@ std::atomic<int> g_top_level_class{0};
 std::atomic<u32> g_texture_capture_requests{0};
 // Ctrl+Shift+U: every texture is read again from the title's memory the next time it is used.
 std::atomic<u32> g_texture_refresh_requests{0};
+// Farpoint (the green world): addresses of layered images with levels that draws or dispatches
+// wrote (filled in vk_rasterizer.cpp). A texture capture also writes these images out as the
+// graphics card holds them, sampled or not, so the scratch cubes of a sky capture can be read.
+std::mutex g_probe_written_mutex;
+std::set<VAddr> g_probe_written;
 } // namespace Common
 
 namespace VideoCore {
@@ -82,6 +88,10 @@ void NoteGpuCopy(VAddr dst, VAddr src, u64 bytes, u32 detail) {
     }
 #endif
 }
+
+// The folder of the texture capture in progress, and a count of captures started (GPU thread).
+static std::filesystem::path g_capture_directory;
+static u32 g_capture_serial = 0;
 
 /// Returns where the texture was written (without extension), or nothing when it was not.
 static std::filesystem::path CaptureSampledTexture(const Image& image, const ImageViewInfo& view,
@@ -120,6 +130,8 @@ static std::filesystem::path CaptureSampledTexture(const Image& image, const Ima
         total_bytes = 0;
         deadline = now + std::chrono::seconds(2);
         LOG_INFO(Render_Vulkan, "Texture source capture: {}", directory.string());
+        g_capture_directory = directory;
+        ++g_capture_serial;
         // Oldest first. Copies: detail bit 0 = copied on the GPU side (else in memory), bit 1 =
         // the source was GPU-written, bit 2 = the destination was, bit 3 = a texture sits at
         // the source. Other events: 16 = range unmapped, 32 = range filled, 64 = GPU-written
@@ -1160,6 +1172,70 @@ ImageId TextureCache::FindImageFromRange(VAddr address, size_t size, bool ensure
     return {};
 }
 
+float TextureCache::DumpGpuImage(ImageId image_id, const std::filesystem::path& capture) {
+    Image& dumped = slot_images[image_id];
+    const auto& info = dumped.info;
+    const u32 layers = info.resources.layers;
+    SmallVector<vk::BufferImageCopy, 16> copies;
+    std::string layout;
+    u64 total = 0;
+    for (u32 m = 0; m < info.resources.levels; ++m) {
+        const u32 width = std::max(info.size.width >> m, 1u);
+        const u32 height = std::max(info.size.height >> m, 1u);
+        const u64 across = info.props.is_block ? (width + 3) / 4 : width;
+        const u64 down = info.props.is_block ? (height + 3) / 4 : height;
+        const u64 bytes = across * down * (info.num_bits / 8) * layers;
+        copies.push_back({
+            .bufferOffset = total,
+            .bufferRowLength = 0,
+            .bufferImageHeight = 0,
+            .imageSubresource{
+                .aspectMask = vk::ImageAspectFlagBits::eColor,
+                .mipLevel = m,
+                .baseArrayLayer = 0,
+                .layerCount = layers,
+            },
+            .imageOffset = {0, 0, 0},
+            .imageExtent = {width, height, 1},
+        });
+        layout += fmt::format("gpu_mip={} offset={} size={}\n", m, total, bytes);
+        total += (bytes + 15) & ~15ull;
+    }
+    const auto download =
+        runtime.GetStagingPool().Request(total, MemoryType::HostCached, 16, false);
+    for (auto& copy : copies) {
+        copy.bufferOffset += download.offset;
+    }
+    runtime.DownloadImage(&dumped, download.buffer, copies);
+    scheduler.Finish();
+    download.Invalidate();
+    auto gpu_path = capture;
+    gpu_path += ".gpu.bin";
+    std::ofstream gpu(gpu_path, std::ios::binary);
+    gpu.write(reinterpret_cast<const char*>(download.mapped), total);
+    auto meta_path = capture;
+    meta_path += ".txt";
+    std::ofstream meta(meta_path, std::ios::app);
+    meta << layout;
+    // Share of level-1 texels at UE4's scratch clear value (green 9000 or more, red below 1).
+    float green = -1.0f;
+    if (info.pixel_format == vk::Format::eR16G16B16A16Sfloat && info.resources.levels > 1) {
+        const u8* level1 = static_cast<const u8*>(download.mapped) + copies[1].bufferOffset -
+                           download.offset;
+        const u64 texels = u64(std::max(info.size.width >> 1, 1u)) *
+                           std::max(info.size.height >> 1, 1u) * std::min(layers, 6u);
+        u64 count = 0;
+        for (u64 t = 0; t < texels; ++t) {
+            u16 r, g;
+            std::memcpy(&r, level1 + t * 8, 2);
+            std::memcpy(&g, level1 + t * 8 + 2, 2);
+            count += g >= 0x7065 && g < 0x7C00 && (r & 0x7FFF) < 0x3C00;
+        }
+        green = texels ? float(count) / float(texels) : 0.0f;
+    }
+    return green;
+}
+
 ImageView& TextureCache::FindTexture(ImageId image_id, const ImageDesc& desc_in) {
     Image& image = slot_images[image_id];
     // A diagnostic (Ctrl+Shift+V): the textures of one class are seen at their largest level
@@ -1245,54 +1321,55 @@ ImageView& TextureCache::FindTexture(ImageId image_id, const ImageDesc& desc_in)
         }
     }
     UpdateImage(image_id);
+    // The texture as the graphics card holds it, level by level, rows packed, written to
+    // <capture>.gpu.bin with its layout appended to <capture>.txt.
     if (const auto capture = CaptureSampledTexture(image, desc.view_info, buffer_cache);
         !capture.empty() && image.info.num_samples == 1 && !image.info.props.is_depth &&
         !image.info.props.is_volume) {
-        // The same texture as the graphics card holds it, level by level, rows packed.
-        const auto& info = image.info;
-        const u32 layers = info.resources.layers;
-        SmallVector<vk::BufferImageCopy, 16> copies;
-        std::string layout;
-        u64 total = 0;
-        for (u32 m = 0; m < info.resources.levels; ++m) {
-            const u32 width = std::max(info.size.width >> m, 1u);
-            const u32 height = std::max(info.size.height >> m, 1u);
-            const u64 across = info.props.is_block ? (width + 3) / 4 : width;
-            const u64 down = info.props.is_block ? (height + 3) / 4 : height;
-            const u64 bytes = across * down * (info.num_bits / 8) * layers;
-            copies.push_back({
-                .bufferOffset = total,
-                .bufferRowLength = 0,
-                .bufferImageHeight = 0,
-                .imageSubresource{
-                    .aspectMask = vk::ImageAspectFlagBits::eColor,
-                    .mipLevel = m,
-                    .baseArrayLayer = 0,
-                    .layerCount = layers,
-                },
-                .imageOffset = {0, 0, 0},
-                .imageExtent = {width, height, 1},
-            });
-            layout += fmt::format("gpu_mip={} offset={} size={}\n", m, total, bytes);
-            total += (bytes + 15) & ~15ull;
-        }
-        const auto download =
-            runtime.GetStagingPool().Request(total, MemoryType::HostCached, 16, false);
-        for (auto& copy : copies) {
-            copy.bufferOffset += download.offset;
-        }
-        runtime.DownloadImage(&image, download.buffer, copies);
-        scheduler.Finish();
-        download.Invalidate();
-        auto gpu_path = capture;
-        gpu_path += ".gpu.bin";
-        std::ofstream gpu(gpu_path, std::ios::binary);
-        gpu.write(reinterpret_cast<const char*>(download.mapped), total);
-        auto meta_path = capture;
-        meta_path += ".txt";
-        std::ofstream meta(meta_path, std::ios::app);
-        meta << layout;
+        (void)DumpGpuImage(image_id, capture);
     }
+#ifdef _WIN32
+    // At the start of a capture, also the layered images with levels that draws or dispatches
+    // wrote (Farpoint: the scratch and final cubes of a sky capture), named <addr>_<fmt>_written.
+    static u32 written_serial = 0; // GPU thread only
+    if (written_serial != g_capture_serial) {
+        written_serial = g_capture_serial;
+        std::vector<VAddr> addresses;
+        {
+            std::scoped_lock lock{Common::g_probe_written_mutex};
+            addresses.assign(Common::g_probe_written.begin(), Common::g_probe_written.end());
+        }
+        u32 written = 0;
+        for (const VAddr address : addresses) {
+            ForEachImageWithAddress(address, [&](ImageId id, Image& candidate) {
+                const auto& info = candidate.info;
+                if (written >= 64 || info.guest_address != address || info.num_samples != 1 ||
+                    info.props.is_depth || info.props.is_volume || info.resources.layers < 6 ||
+                    info.resources.levels < 2) {
+                    return;
+                }
+                ++written;
+                const auto stem = g_capture_directory /
+                                  fmt::format("{:x}_{}_written", info.guest_address,
+                                              static_cast<u32>(info.pixel_format));
+                auto meta_path = stem;
+                meta_path += ".txt";
+                {
+                    std::ofstream meta(meta_path);
+                    meta << fmt::format(
+                        "format={} width={} height={} levels={} layers={} flags={:#x} "
+                        "size={}\n",
+                        vk::to_string(info.pixel_format), info.size.width, info.size.height,
+                        info.resources.levels, info.resources.layers,
+                        static_cast<u32>(candidate.flags), info.guest_size);
+                }
+                (void)DumpGpuImage(id, stem);
+            });
+        }
+        LOG_INFO(Render_Vulkan, "Texture source capture: {} written layered images added",
+                 written);
+    }
+#endif
     return image.FindView(desc.view_info);
 }
 

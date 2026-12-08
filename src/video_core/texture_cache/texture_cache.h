@@ -3,6 +3,7 @@
 
 #pragma once
 
+#include <filesystem>
 #include <mutex>
 #include <source_location>
 #include <utility>
@@ -152,6 +153,12 @@ public:
 
     /// Retrieves an image view with the properties of the specified image id.
     [[nodiscard]] ImageView& FindTexture(ImageId image_id, const ImageDesc& desc);
+
+    /// Diagnostic (Farpoint, the green world): writes the image as the graphics card holds it to
+    /// <stem>.gpu.bin, appending its layout to <stem>.txt. Waits for the GPU. For an RGBA16F
+    /// image with levels, returns the share of level-1 texels whose green is at least 9000 while
+    /// red is below 1 (the value UE4 clears its scratch cubes to); otherwise -1.
+    float DumpGpuImage(ImageId image_id, const std::filesystem::path& stem);
 
     /// Retrieves the render target with specified properties
     [[nodiscard]] ImageView& FindRenderTarget(ImageId image_id, const ImageDesc& desc);

@@ -8,6 +8,11 @@
 #include <bit>
 #include <cstdlib>
 #include <fstream>
+#include <set>
+#include <mutex>
+#include <optional>
+#include <filesystem>
+#include <string_view>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -32,18 +37,26 @@
 #include "video_core/texture_cache/image_view.h"
 #include "video_core/texture_cache/texture_cache.h"
 
+namespace Common {
+// Kept in texture_cache.cpp (layered images with levels written by draws or dispatches).
+extern std::mutex g_probe_written_mutex;
+extern std::set<VAddr> g_probe_written;
+} // namespace Common
+
 namespace Vulkan {
 
 // Diagnostic (Farpoint: the green world). A sky-light cube (RGBA16F, 128 a side, 8 levels) was
-// caught with the green channel of its smaller levels at 10000 (the most its filter lets
-// through) wherever the sky capture is empty, while red and blue are near 0. To see how such a
-// cube gets its levels, GPU work that writes into a layered image with levels, or into a small
-// square RGBA16F target, is listed in the log with what that work reads. A target address and
-// shader pair is listed the first time it is seen and again after 120 s, at most 12000 lines.
+// caught with the green channel of its smaller levels at 10000 wherever the sky capture is
+// empty, while red and blue are near 0 (UE4 clears its scratch cubes to 0, 10000, 0, 0). To
+// see how such a cube gets its levels, GPU work that writes into a layered image with levels,
+// or into a small square RGBA16F target, is listed in the log with what that work reads. A
+// target address and shader pair is listed the first time it is seen and again after 120 s,
+// at most 12000 lines (layered images with levels: every write, see TakeLayered).
 // SHADPS4_PROBE_WATCH=0 turns it off.
 namespace ProbeWatch {
 using Clock = std::chrono::steady_clock;
 struct Sampled {
+    VideoCore::ImageId image_id;
     VAddr image_address;
     VAddr address;
     vk::Format format;
@@ -56,6 +69,7 @@ struct Sampled {
     u32 image_layers;
     bool storage;
     bool watched;
+    bool layered;
 };
 static std::vector<Sampled> g_sampled; // GPU thread only, for the draw or dispatch being bound
 static std::unordered_map<u64, Clock::time_point> g_seen;
@@ -91,6 +105,40 @@ static bool Take(u64 key) {
     ++g_lines;
     return true;
 }
+
+// Layered images with levels (cubes with smaller copies): every write is listed, not just the
+// first per target and shader, so that a whole sky capture can be followed face by face; at
+// most 8000 such lines. Their addresses are kept for the texture capture.
+static u32 g_layered_lines = 0;
+
+static bool IsLayeredWithLevels(const VideoCore::Image& image) {
+    return image.info.resources.layers >= 6 && image.info.resources.levels > 1;
+}
+
+static bool TakeLayered(VAddr image_address) {
+    {
+        std::scoped_lock lock{Common::g_probe_written_mutex};
+        Common::g_probe_written.insert(image_address);
+    }
+    if (g_layered_lines >= 8000) {
+        return false;
+    }
+    ++g_layered_lines;
+    return true;
+}
+
+// A sky capture ends with a dispatch that writes the last level of a cube while reading other
+// cubes (Farpoint: filtered levels copied from the two scratch cubes into the final one). The
+// cubes it read and wrote are then written out at once to user/captures/sky-<ms>, with the
+// share of their level-1 texels at the scratch clear value, for at most 40 captures.
+struct SkyDump {
+    VideoCore::ImageId target;
+    VAddr target_address;
+    std::vector<std::pair<VideoCore::ImageId, VAddr>> sources;
+};
+static std::unordered_map<VAddr, std::vector<std::pair<VideoCore::ImageId, VAddr>>> g_sources;
+static std::optional<SkyDump> g_pending_dump;
+static u32 g_sky_dumps = 0;
 
 static double Seconds() {
     return std::chrono::duration<double>(Clock::now() - g_start).count();
@@ -770,6 +818,56 @@ void Rasterizer::DrawIndirect(bool is_indexed, VAddr arg_address, u32 offset, u3
     ResetBindings(false);
 }
 
+// See ProbeWatch::SkyDump.
+void Rasterizer::DumpSkyCapture() {
+    if (!ProbeWatch::g_pending_dump) {
+        return;
+    }
+    const ProbeWatch::SkyDump dump = std::move(*ProbeWatch::g_pending_dump);
+    ProbeWatch::g_pending_dump.reset();
+    if (ProbeWatch::g_sky_dumps >= 40) {
+        return;
+    }
+    ++ProbeWatch::g_sky_dumps;
+    const auto directory =
+        std::filesystem::path("user/captures") /
+        fmt::format("sky-{}", u64(ProbeWatch::Seconds() * 1000.0));
+    std::error_code ec;
+    std::filesystem::create_directories(directory, ec);
+    if (ec) {
+        return;
+    }
+    std::string summary;
+    const auto write_out = [&](VideoCore::ImageId id, VAddr address, std::string_view role) {
+        const auto& image = texture_cache.GetImage(id);
+        const auto& info = image.info;
+        if (info.guest_address != address || info.num_samples != 1 || info.props.is_depth) {
+            return;
+        }
+        const auto stem = directory / fmt::format("{:x}_{}_{}", address,
+                                                  static_cast<u32>(info.pixel_format), role);
+        {
+            auto meta_path = stem;
+            meta_path += ".txt";
+            std::ofstream meta(meta_path);
+            meta << fmt::format("format={} width={} height={} levels={} layers={} flags={:#x}\n",
+                                vk::to_string(info.pixel_format), info.size.width,
+                                info.size.height, info.resources.levels, info.resources.layers,
+                                static_cast<u32>(image.flags));
+        }
+        const float green = texture_cache.DumpGpuImage(id, stem);
+        summary += fmt::format(" {} {:#x}: {:.1f}%", role, address, green * 100.0f);
+    };
+    write_out(dump.target, dump.target_address, "final");
+    for (const auto& [id, address] : dump.sources) {
+        write_out(id, address, "scratch");
+    }
+    LOG_INFO(Render_Vulkan,
+             "ProbeWatch: {:.2f} s sky capture written out to {}; level-1 texels at the scratch "
+             "clear value:{}",
+             ProbeWatch::Seconds(), directory.string(), summary);
+}
+
 void Rasterizer::DispatchDirect() {
     RENDERER_TRACE;
     Common::FarpointProbe::AddGpuCommand(1);
@@ -804,6 +902,7 @@ void Rasterizer::DispatchDirect() {
     DebugState.IncDispatch();
 
     ResetBindings(true);
+    DumpSkyCapture();
 }
 
 void Rasterizer::DispatchIndirect(VAddr address, u32 offset, u32 size) {
@@ -1468,6 +1567,7 @@ void Rasterizer::BindTextures(const Shader::Info& stage, Shader::Backend::Bindin
             if (ProbeWatch::Enabled()) {
                 const auto& range = desc.view_info.range;
                 ProbeWatch::g_sampled.push_back({
+                    .image_id = image_id,
                     .image_address = image.info.guest_address,
                     .address = desc.info.guest_address,
                     .format = image.info.pixel_format,
@@ -1481,6 +1581,7 @@ void Rasterizer::BindTextures(const Shader::Info& stage, Shader::Backend::Bindin
                     .storage = is_storage,
                     .watched = is_storage && ProbeWatch::Watched(image, desc.info.size.width,
                                                                  desc.info.size.height),
+                    .layered = ProbeWatch::IsLayeredWithLevels(image),
                 });
             }
 
@@ -1491,8 +1592,36 @@ void Rasterizer::BindTextures(const Shader::Info& stage, Shader::Backend::Bindin
 
     if (ProbeWatch::Enabled() && stage.sw_stage == Shader::SwStage::Compute) {
         for (const auto& written : ProbeWatch::g_sampled) {
-            if (!written.watched ||
-                !ProbeWatch::Take((written.address * 31) ^ stage.pgm_hash ^ written.base_level)) {
+            if (!written.storage || !written.layered) {
+                continue;
+            }
+            auto& sources = ProbeWatch::g_sources[written.image_address];
+            if (written.base_level == 0) {
+                sources.clear();
+            }
+            for (const auto& read : ProbeWatch::g_sampled) {
+                if (read.storage || !read.layered ||
+                    std::ranges::any_of(sources, [&](const auto& known) {
+                        return known.second == read.image_address;
+                    })) {
+                    continue;
+                }
+                sources.emplace_back(read.image_id, read.image_address);
+            }
+            if (written.base_level + written.levels == written.image_levels && !sources.empty()) {
+                ProbeWatch::g_pending_dump = ProbeWatch::SkyDump{
+                    written.image_id, written.image_address, std::move(sources)};
+                ProbeWatch::g_sources.erase(written.image_address);
+            }
+            break;
+        }
+        for (const auto& written : ProbeWatch::g_sampled) {
+            if (!written.watched) {
+                continue;
+            }
+            if (written.layered ? !ProbeWatch::TakeLayered(written.image_address)
+                                : !ProbeWatch::Take((written.address * 31) ^ stage.pgm_hash ^
+                                                    written.base_level)) {
                 continue;
             }
             LOG_INFO(Render_Vulkan,
@@ -1583,15 +1712,18 @@ RenderState Rasterizer::BeginRendering(const GraphicsPipeline* pipeline) {
             ProbeWatch::Watched(*image, desc.info.size.width, desc.info.size.height)) {
             const auto* fs = pipeline->GetStages()[u32(Shader::SwStage::Fragment)];
             const u64 fs_hash = fs ? fs->pgm_hash : 0;
-            if (ProbeWatch::Take((col_buf.Address() * 31) ^ fs_hash)) {
+            if (ProbeWatch::IsLayeredWithLevels(*image)
+                    ? ProbeWatch::TakeLayered(image->info.guest_address)
+                    : ProbeWatch::Take((col_buf.Address() * 31) ^ fs_hash)) {
                 LOG_INFO(Render_Vulkan,
                          "ProbeWatch: {:.2f} s draw fs {:016x} into {:#x} {}x{} {} -> image "
-                         "{:#x} {}x{} levels {} layers {}, level {} layer {}{}{} | reads{}",
+                         "{:#x} {}x{} levels {} layers {}, level {} layer {}+{}{}{} | reads{}",
                          ProbeWatch::Seconds(), fs_hash, col_buf.Address(),
                          desc.info.size.width, desc.info.size.height,
                          vk::to_string(desc.info.pixel_format), image->info.guest_address,
                          image->info.size.width, image->info.size.height,
                          image->info.resources.levels, image->info.resources.layers, mip, slice,
+                         image_view.info.range.extent.layers,
                          is_clear ? ", cleared first" : "",
                          regs.blend_control[cb].enable ? ", blended" : "",
                          ProbeWatch::Describe(false));
