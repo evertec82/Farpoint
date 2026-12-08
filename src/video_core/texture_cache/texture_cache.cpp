@@ -1110,18 +1110,45 @@ ImageId TextureCache::FindImage(ImageDesc& desc, bool exact_fmt) {
         image_ids.clear();
         ForEachImageInRegion(info.guest_address, info.guest_size,
                              [&](ImageId id, Image& image) { image_ids.push_back(id); });
+        // The level and layer found for the request are kept unless a later overlap gives a
+        // different image or a level/layer of its own. Before, each step reset them: when the
+        // request was a level of a larger image (a render target at one level of a cube) and a
+        // later step merged a small piece into that same image (returning it with no level),
+        // the draw went to level 0 instead. Farpoint: UE4's sky-light filter drew faces 3-5 of
+        // level 1 into level 0 of the scratch cube, whose level 1 kept the clear value
+        // (0, 10000, 0, 0): the green world. SHADPS4_OVERLAP_VIEW_RESET=1 restores the reset.
+        static const bool view_reset = [] {
+            const char* value = std::getenv("SHADPS4_OVERLAP_VIEW_RESET");
+            return value != nullptr && value[0] == '1';
+        }();
         for (const auto& cache_id : image_ids) {
-            view_mip = -1;
-            view_slice = -1;
+            if (view_reset) {
+                view_mip = -1;
+                view_slice = -1;
+            }
 
+            const VAddr piece_address = slot_images[cache_id].info.guest_address;
             const auto& merged_info = image_id ? slot_images[image_id].info : info;
             auto [overlap_image_id, overlap_view_mip, overlap_view_slice] =
                 ResolveOverlap(merged_info, desc.type, cache_id, image_id);
-            if (overlap_image_id) {
-                image_id = overlap_image_id;
+            if (!overlap_image_id) {
+                continue;
+            }
+            const bool same_image = overlap_image_id == image_id;
+            if (view_reset || !same_image || overlap_view_mip >= 0 || overlap_view_slice >= 0) {
                 view_mip = overlap_view_mip;
                 view_slice = overlap_view_slice;
+            } else if (view_mip >= 0 || view_slice >= 0) {
+                static u32 logged = 0; // GPU thread only
+                if (logged++ < 32) {
+                    LOG_INFO(Render_Vulkan,
+                             "Image at {:#x}: level {} layer {} of image {:#x} kept after a piece "
+                             "{:#x} was merged into it",
+                             info.guest_address, view_mip, view_slice,
+                             slot_images[image_id].info.guest_address, piece_address);
+                }
             }
+            image_id = overlap_image_id;
         }
     }
 
