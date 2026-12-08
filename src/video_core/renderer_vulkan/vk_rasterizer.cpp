@@ -140,6 +140,17 @@ static std::unordered_map<VAddr, std::vector<std::pair<VideoCore::ImageId, VAddr
 static std::optional<SkyDump> g_pending_dump;
 static u32 g_sky_dumps = 0;
 
+// Off unless SHADPS4_SKY_DUMPS=1: with the automatic dumps on (build 61), the HZB occlusion test
+// judged visible rocks hidden (pop-in), reproduced twice and gone with build 60; the cause is
+// not understood. Ctrl+Shift+X still writes the written cubes out (the *_written files).
+static bool SkyDumpsEnabled() {
+    static const bool on = [] {
+        const char* value = std::getenv("SHADPS4_SKY_DUMPS");
+        return value != nullptr && value[0] == '1';
+    }();
+    return on;
+}
+
 static double Seconds() {
     return std::chrono::duration<double>(Clock::now() - g_start).count();
 }
@@ -820,7 +831,7 @@ void Rasterizer::DrawIndirect(bool is_indexed, VAddr arg_address, u32 offset, u3
 
 // See ProbeWatch::SkyDump.
 void Rasterizer::DumpSkyCapture() {
-    if (!ProbeWatch::g_pending_dump) {
+    if (!ProbeWatch::SkyDumpsEnabled() || !ProbeWatch::g_pending_dump) {
         return;
     }
     const ProbeWatch::SkyDump dump = std::move(*ProbeWatch::g_pending_dump);
@@ -1592,7 +1603,7 @@ void Rasterizer::BindTextures(const Shader::Info& stage, Shader::Backend::Bindin
 
     if (ProbeWatch::Enabled() && stage.sw_stage == Shader::SwStage::Compute) {
         for (const auto& written : ProbeWatch::g_sampled) {
-            if (!written.storage || !written.layered) {
+            if (!ProbeWatch::SkyDumpsEnabled() || !written.storage || !written.layered) {
                 continue;
             }
             auto& sources = ProbeWatch::g_sources[written.image_address];
