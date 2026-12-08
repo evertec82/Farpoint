@@ -658,6 +658,28 @@ ImageId TextureCache::ResolveDepthOverlap(const ImageInfo& requested_info, Bindi
     return cache_image_id;
 }
 
+// Pieces drawn by the GPU that lie inside the image being looked up (a level or layer of it) but
+// were met before any image existed to copy them into (GPU thread only). FindImage copies them in
+// once the image exists, instead of leaving them out. Farpoint: a level of a cube or of a depth
+// pyramid drawn into its own small image would otherwise stay apart; the larger image keeps old
+// or cleared contents in that level (the green sky light: UE4's scratch clear 0, 10000, 0, 0),
+// and later draws may keep landing in the small image. SHADPS4_OVERLAP_LEFT_OUT=1 restores
+// leaving them out.
+struct LeftOutPiece {
+    ImageId id;
+    u32 mip;
+    u32 slice;
+};
+static std::vector<LeftOutPiece> g_left_out_pieces;
+
+static bool LeaveOutPieces() {
+    static const bool leave = [] {
+        const char* value = std::getenv("SHADPS4_OVERLAP_LEFT_OUT");
+        return value != nullptr && value[0] == '1';
+    }();
+    return leave;
+}
+
 std::tuple<ImageId, int, int> TextureCache::ResolveOverlap(const ImageInfo& image_info,
                                                            BindingType binding,
                                                            ImageId cache_image_id,
@@ -1005,6 +1027,9 @@ std::tuple<ImageId, int, int> TextureCache::ResolveOverlap(const ImageInfo& imag
                     }
                     runtime.CopyMip(&cache_image, &merged_image, mip, slice);
                     FreeImage(cache_image_id);
+                } else if (True(cache_image.flags & ImageFlagBits::GpuModified) &&
+                           !LeaveOutPieces()) {
+                    g_left_out_pieces.push_back({cache_image_id, mip, slice});
                 } else if (watch_piece) {
                     ++piece_lines;
                     LOG_INFO(Render_Vulkan,
@@ -1048,6 +1073,7 @@ ImageId TextureCache::ExpandImage(const ImageInfo& info, ImageId image_id) {
 ImageId TextureCache::FindImage(ImageDesc& desc, bool exact_fmt) {
     const auto& info = desc.info;
     ASSERT(info.guest_address != 0);
+    g_left_out_pieces.clear();
 
     SmallVector<ImageId, 8> image_ids;
     ForEachImageWithAddress(info.guest_address,
@@ -1128,6 +1154,53 @@ ImageId TextureCache::FindImage(ImageDesc& desc, bool exact_fmt) {
                      : desc.type == BindingType::Storage    ? "as storage"
                                                             : "as a texture");
         }
+    }
+
+    // Copy in the GPU-drawn pieces met before the image existed (see g_left_out_pieces).
+    if (!g_left_out_pieces.empty()) {
+        Image& whole = slot_images[image_id];
+        static u32 logged = 0; // GPU thread only
+        for (const auto& piece : g_left_out_pieces) {
+            Image& part = slot_images[piece.id];
+            const auto& wi = whole.info;
+            const auto& pi = part.info;
+            const u32 w_dim = wi.props.is_block ? 2 : 0;
+            const u32 p_dim = pi.props.is_block ? 2 : 0;
+            const bool fits =
+                piece.id != image_id && wi.guest_address == info.guest_address &&
+                piece.mip < wi.resources.levels && piece.slice < wi.resources.layers &&
+                wi.num_bits == pi.num_bits && wi.props.is_block == pi.props.is_block &&
+                wi.num_samples == pi.num_samples && pi.resources.levels == 1 &&
+                !wi.props.is_volume && !pi.props.is_volume &&
+                std::max(wi.size.width >> (piece.mip + w_dim), 1u) == (pi.size.width >> p_dim) &&
+                std::max(wi.size.height >> (piece.mip + w_dim), 1u) ==
+                    (pi.size.height >> p_dim) &&
+                std::max<u32>(wi.mips_layout[piece.mip].pitch >> w_dim, 1u) ==
+                    (pi.pitch >> p_dim);
+            if (logged < 64) {
+                ++logged;
+                LOG_INFO(Render_Vulkan,
+                         "Image at {:#x} ({}x{} {}, {} levels, {} layers): GPU-drawn piece {:#x} "
+                         "({}x{} {}) is its level {} layer {}; {}",
+                         wi.guest_address, wi.size.width, wi.size.height,
+                         vk::to_string(wi.pixel_format), wi.resources.levels, wi.resources.layers,
+                         pi.guest_address, pi.size.width, pi.size.height,
+                         vk::to_string(pi.pixel_format), piece.mip, piece.slice,
+                         fits ? "copied in after the image was made"
+                              : "does not fit, left out as before");
+            }
+            if (!fits) {
+                continue;
+            }
+            RefreshImage(whole);
+            runtime.CopyMip(&part, &whole, piece.mip, piece.slice);
+            whole.flags |= ImageFlagBits::GpuModified;
+            if (part.binding.is_bound || part.binding.is_target) {
+                part.binding.needs_rebind = 1u;
+            }
+            FreeImage(piece.id);
+        }
+        g_left_out_pieces.clear();
     }
 
     Image& image = slot_images[image_id];
