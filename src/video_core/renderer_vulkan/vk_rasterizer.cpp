@@ -567,6 +567,16 @@ static void OnDraw(const AmdGpu::Regs& regs, const GraphicsPipeline* pipeline) {
         g_depth_height = g_frame_depth_height;
         g_depth_format = g_frame_depth_format;
         g_frame_depth_pitch = 0;
+    }
+}
+
+/// After the FXAA draw's resources are bound (and with them the textures it reads).
+static void OnResourcesBound() {
+    if (!g_in_fxaa) {
+        return;
+    }
+    g_in_fxaa = false;
+    if (g_tonemap_eye == 1) {
         const auto now = Clock::now();
         if (now - g_period >= std::chrono::seconds{1}) {
             g_period = now;
@@ -989,6 +999,7 @@ void Rasterizer::Draw(bool is_indexed, u32 index_offset) {
     if (!BindResources(pipeline)) {
         return;
     }
+    DlssProbe::OnResourcesBound();
     const auto state = BeginRendering(pipeline);
 
     BindVertexBuffers(pipeline);
