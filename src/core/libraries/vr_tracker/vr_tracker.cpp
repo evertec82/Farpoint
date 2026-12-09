@@ -35,6 +35,20 @@
 #include "core/vr/vr_runtime.h"
 #include "video_core/amdgpu/liverpool.h"
 
+namespace Common {
+extern std::atomic<int> g_cmask_fill; // video_core/buffer_cache/buffer_cache.cpp
+// video_core/renderer_vulkan/vk_rasterizer.cpp
+extern std::atomic<int> g_partial_stencil_clears;
+extern std::atomic<bool> g_relax_depth_equal;
+extern std::atomic<u32> g_frame_capture_requests;
+extern std::atomic<u32> g_skip_draws;
+extern std::atomic<u32> g_view_dump_requests;
+extern std::atomic<int> g_full_size_textures; // video_core/texture_cache/texture_cache.cpp
+extern std::atomic<u32> g_texture_capture_requests;
+extern std::atomic<int> g_top_level_class;
+extern std::atomic<u32> g_texture_refresh_requests;
+} // namespace Common
+
 namespace Libraries::VrTracker {
 
 static bool g_library_initialized = false;
@@ -379,20 +393,6 @@ s32 PS4_SYSV_ABI sceVrTrackerGetPlayAreaWarningInfo(OrbisVrTrackerPlayAreaWarnin
 //    controller or holds the gun's foregrip, using the title's own attach functions.
 // Addresses are those of CUSA04508 01.xx as decompiled (image base 0) and are each checked
 // before anything is changed.
-namespace Common {
-extern std::atomic<int> g_cmask_fill; // video_core/buffer_cache/buffer_cache.cpp
-// video_core/renderer_vulkan/vk_rasterizer.cpp
-extern std::atomic<int> g_partial_stencil_clears;
-extern std::atomic<bool> g_relax_depth_equal;
-extern std::atomic<u32> g_frame_capture_requests;
-extern std::atomic<u32> g_skip_draws;
-extern std::atomic<u32> g_view_dump_requests;
-extern std::atomic<int> g_full_size_textures; // video_core/texture_cache/texture_cache.cpp
-extern std::atomic<u32> g_texture_capture_requests;
-extern std::atomic<int> g_top_level_class;
-extern std::atomic<u32> g_texture_refresh_requests;
-} // namespace Common
-
 namespace FarpointLeftHand {
 
 constexpr u64 PadPoseSlot = 0x47391d8;
