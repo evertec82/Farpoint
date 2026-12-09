@@ -1,0 +1,9 @@
+# Engine settings held by the emulator while Farpoint runs.
+# One name=value per line; a value with a "." is a float, otherwise an integer.
+# In game Ctrl+Shift+number switches a line between this value and the game's own
+# (high beep = held at this value, low beep = the game's). Ctrl+Shift+0 switches all.
+# A line starting with "-" starts at the game's own value.
+# The launcher's "No texture blur" and "Skip objects hidden" boxes come first (keys 1 and 2
+# when both are ticked); the lines below follow:
+# 3 keep detailed models four times further (kept on).
+r.StaticMeshLODDistanceScale=0.25
