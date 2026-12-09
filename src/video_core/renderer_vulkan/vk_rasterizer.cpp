@@ -596,7 +596,6 @@ static void OnDraw(const AmdGpu::Regs& regs, const GraphicsPipeline* pipeline) {
     }
 }
 
-/// After the FXAA draw's resources are bound (and with them the textures it reads).
 static void OnResourcesBound() {
     if (!g_in_fxaa) {
         return;
