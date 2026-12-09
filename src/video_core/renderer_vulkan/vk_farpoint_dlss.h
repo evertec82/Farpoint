@@ -70,6 +70,11 @@ float UpscaleRatio();
 void SetOutputSize(u32 width, u32 height);
 std::pair<u32, u32> OutputSize();
 
+/// Ctrl+Shift+S, a control for upscaling: the game's smaller picture is scaled up (bilinear)
+/// through the same path to the headset instead of DLSS, and the camera offsets are off.
+bool SpatialControl();
+void ToggleSpatialControl();
+
 /// Contrast adaptive sharpening of the DLAA picture, 0 (none) to 1 (the VR menu).
 float Sharpening();
 void SetSharpening(float amount);
@@ -108,7 +113,12 @@ public:
     /// `picture` (the tone-mapped picture of both eyes, side by side), into a full-size picture
     /// kept for the frame whose final picture is at `frame_address` (FXAA's target). Outside
     /// rendering. Whether it was done.
-    bool FinishUpscale(int eye, VideoCore::Image& picture, VAddr frame_address);
+    /// `picture_view`: the view the FXAA draw reads the picture through.
+    bool FinishUpscale(int eye, VideoCore::Image& picture, vk::ImageView picture_view,
+                       VAddr frame_address);
+    /// Presenter lookups since the last call: how many found a pair of the newest frame, of
+    /// one frame before, of two or more before, and how many found none.
+    std::array<u32, 4> TakeLookupCounts();
 
     /// The full-size pictures made for the frame whose final picture is at `frame_address`,
     /// when both eyes of that frame have one: for the headset in place of the game's picture.
@@ -145,6 +155,9 @@ private:
         float jitter_x{};
         float jitter_y{};
         bool camera_reset{};
+        std::array<float, 16> clip_to_prev{}; ///< for an upscaling capture
+        float taa_index{};
+        float taa_count{};
     };
     /// What the images and the helper are made for.
     struct Setup {
@@ -166,12 +179,21 @@ private:
     };
     struct Helper;
     struct Capture;
+    struct UpCapture;
 
     void CreatePipeline();
     void CreateSharpenPipeline();
+    void CreatePicturePipeline();
     bool StartCapture(u32 eye_width, u32 eye_height);
     void CaptureInputs(vk::CommandBuffer cmdbuf, const EyeImages& e, const Camera& camera);
     void CaptureOutput(vk::CommandBuffer cmdbuf, const SharedImage& output, vk::ImageLayout layout);
+    bool MakeHostBuffer(vk::DeviceSize size, vk::Buffer& buffer, vk::DeviceMemory& memory,
+                        u8*& mapped);
+    bool StartUpCapture();
+    void UpCaptureInputs(vk::CommandBuffer cmdbuf, int eye, const EyeImages& e,
+                         vk::ImageLayout color_layout);
+    void UpCapturePresent(vk::CommandBuffer cmdbuf, int eye, vk::Image target, u32 slot_index,
+                          VAddr frame_address);
     bool CreateImages(const Setup& wanted);
     void DestroyImages();
     bool CreatePresentSlots(u32 width, u32 height);
@@ -209,6 +231,10 @@ private:
     vk::UniqueDescriptorSetLayout sharpen_set_layout;
     vk::UniquePipelineLayout sharpen_layout;
     vk::UniquePipeline sharpen_pipeline;
+    vk::UniqueDescriptorSetLayout picture_set_layout;
+    vk::UniquePipelineLayout picture_layout;
+    vk::UniquePipeline picture_pipeline;
+    mutable std::array<u32, 4> lookup_counts{};
 
     Setup setup{}; ///< what the images now are for (width 0: none)
     bool images_failed{};
@@ -223,6 +249,7 @@ private:
     std::atomic<u64> wait_for{0}; ///< the latest job; every submission waits for it
     std::unique_ptr<Helper> helper;
     std::unique_ptr<Capture> capture;
+    std::unique_ptr<UpCapture> up_capture;
     u32 capture_requests_seen{};
     u32 captures_made{};
     std::array<PresentSlot, 2> present_slots;

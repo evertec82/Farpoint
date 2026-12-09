@@ -1205,6 +1205,7 @@ void Rasterizer::Draw(bool is_indexed, u32 index_offset) {
     DlssProbe::OnDraw(regs, pipeline);
     farpoint_scene_id = {};
     farpoint_ldr_id = {};
+    farpoint_ldr_view = {};
     DlssProbe::TraceDraw(regs, pipeline, memory);
     FrameCapture(regs, pipeline, regs.num_indices * regs.num_instances.NumInstances(),
                  is_indexed);
@@ -1364,14 +1365,14 @@ void Rasterizer::ApplyFarpointDlss(int eye) {
 }
 
 void Rasterizer::ApplyFarpointUpscale(int eye, VAddr frame_address) {
-    if (FarpointDlss::UpscaleRatio() <= 0.0f || !farpoint_ldr_id) {
+    if (FarpointDlss::UpscaleRatio() <= 0.0f || !farpoint_ldr_id || !farpoint_ldr_view) {
         return;
     }
     static u32 done = 0;
     static u32 left_alone = 0;
     static auto period = std::chrono::steady_clock::now();
     auto& picture = texture_cache.GetImage(farpoint_ldr_id);
-    if (farpoint_dlss->FinishUpscale(eye, picture, frame_address)) {
+    if (farpoint_dlss->FinishUpscale(eye, picture, farpoint_ldr_view, frame_address)) {
         ++done;
     } else {
         ++left_alone;
@@ -1379,9 +1380,12 @@ void Rasterizer::ApplyFarpointUpscale(int eye, VAddr frame_address) {
     if (const auto now = std::chrono::steady_clock::now();
         now - period >= std::chrono::seconds{10}) {
         period = now;
+        const auto lookups = farpoint_dlss->TakeLookupCounts();
         LOG_INFO(Render_Vulkan,
-                 "Farpoint DLSS upscaling: in the last 10 s {} eye pictures made, {} not", done,
-                 left_alone);
+                 "Farpoint DLSS upscaling: in the last 10 s {} eye pictures made, {} not{}; "
+                 "headset frames given the newest pair {}, the one before {}, older {}, none {}",
+                 done, left_alone, FarpointDlss::SpatialControl() ? " (control: scaled up)" : "",
+                 lookups[0], lookups[1], lookups[2], lookups[3]);
         done = 0;
         left_alone = 0;
     }
@@ -2219,6 +2223,20 @@ void Rasterizer::BindTextures(const Shader::Info& stage, Shader::Backend::Bindin
             if (DlssProbe::FxaaEye() >= 0 && !is_storage && !farpoint_ldr_id &&
                 image.info.resources.levels == 1 && image.info.resources.layers == 1) {
                 farpoint_ldr_id = image_id;
+                farpoint_ldr_view = *image_view.image_view;
+                static bool said = false;
+                if (!said) {
+                    said = true;
+                    const auto& mapping = image_view.info.mapping;
+                    LOG_INFO(Render_Vulkan,
+                             "Farpoint DLSS: FXAA reads {:#x} ({}x{} {}) through a {} view, "
+                             "channels r={} g={} b={} a={}",
+                             image.info.guest_address, image.info.size.width,
+                             image.info.size.height, vk::to_string(image.info.pixel_format),
+                             vk::to_string(image_view.info.format), static_cast<u32>(mapping.r),
+                             static_cast<u32>(mapping.g), static_cast<u32>(mapping.b),
+                             static_cast<u32>(mapping.a));
+                }
             }
             const auto binding = image.binding;
 

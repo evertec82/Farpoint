@@ -59,6 +59,8 @@ void SetJitterFlip(int flip);
 void RequestCapture();
 float UpscaleRatio();
 void SetOutputSize(u32 width, u32 height);
+bool SpatialControl();
+void ToggleSpatialControl();
 } // namespace Vulkan::FarpointDlss
 
 namespace Libraries::VrTracker {
@@ -1928,10 +1930,20 @@ static void Keys(u64 base) {
         const bool y_down = chord && (GetAsyncKeyState('Y') & 0x8000) != 0;
         if (y_down && !y_was_down) {
             Vulkan::FarpointDlss::RequestCapture();
-            LOG_INFO(Lib_VrTracker, "Farpoint: DLAA capture asked for");
+            LOG_INFO(Lib_VrTracker, "Farpoint: DLAA / DLSS capture asked for");
             Sound(true);
         }
         y_was_down = y_down;
+
+        // Ctrl+Shift+S: while upscaling, the game's smaller picture scaled up in DLSS's place (a
+        // control for the upscaling path; high beep = control on).
+        static bool s_was_down = false;
+        const bool s_down = chord && (GetAsyncKeyState('S') & 0x8000) != 0;
+        if (s_down && !s_was_down) {
+            Vulkan::FarpointDlss::ToggleSpatialControl();
+            Sound(Vulkan::FarpointDlss::SpatialControl());
+        }
+        s_was_down = s_down;
 
         // The camera's sub-pixel offset a frame (UE4's temporal AA jitter), while DLAA runs and
         // only then. The game has the code; it runs it only for its own temporal AA (AA method

@@ -1,0 +1,26 @@
+// SPDX-FileCopyrightText: Copyright 2026 shadPS4 Emulator Project
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+#version 450
+
+// Farpoint, DLSS upscaling: one eye of the game's tone-mapped picture, read as the game's own FXAA
+// draw reads it (through its view: channel order and sRGB as the game set them), into the
+// helper's colour image.
+
+layout(local_size_x = 8, local_size_y = 8) in;
+
+layout(binding = 0) uniform sampler2D picture;
+layout(binding = 1, rgba16f) uniform writeonly image2D colour;
+
+layout(push_constant) uniform Push {
+    ivec2 origin; // the eye's first column and row in the picture
+    ivec2 size;   // the eye's size
+};
+
+void main() {
+    const ivec2 pixel = ivec2(gl_GlobalInvocationID.xy);
+    if (any(greaterThanEqual(pixel, size))) {
+        return;
+    }
+    imageStore(colour, pixel, texelFetch(picture, origin + pixel, 0));
+}
