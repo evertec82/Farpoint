@@ -1330,6 +1330,7 @@ void Rasterizer::ApplyFarpointDlss(int eye) {
     camera.jitter_x = v[0x890 / 4 + 2];
     camera.jitter_y = v[0x890 / 4 + 3];
     camera.reset = DlssProbe::HistoryBroken(eye);
+    camera.view = v;
     if (farpoint_dlss->Apply(eye, eye_width, eye_height, scene, depth, depth_view, camera)) {
         ++done;
         summary();

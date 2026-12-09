@@ -13,6 +13,7 @@
 #include <chrono>
 #include <cstdlib>
 #include <filesystem>
+#include <fstream>
 #include <mutex>
 #include <string_view>
 #include <thread>
@@ -22,6 +23,7 @@
 #include "common/path_util.h"
 #include "common/polyfill_thread.h"
 #include "common/thread.h"
+#include "video_core/host_shaders/farpoint_cas_comp.h"
 #include "video_core/host_shaders/farpoint_motion_comp.h"
 #include "video_core/renderer_vulkan/farpoint_dlss_protocol.h"
 #include "video_core/renderer_vulkan/vk_farpoint_dlss.h"
@@ -40,6 +42,23 @@ namespace {
 std::atomic<int> g_mode{-1};
 std::atomic<bool> g_jitter_wanted{false};
 std::atomic<int> g_jitter_flip{-1};
+std::atomic<float> g_sharpening{0.0f};
+std::atomic<u32> g_capture_requests{0};
+
+struct SharpenPush {
+    s32 size[2];
+    float sharpness;
+};
+
+// The capture (Ctrl+Shift+Y).
+constexpr u32 CaptureFrames = 120;
+constexpr u32 CaptureSize = 512;
+constexpr u64 CaptureBytes[4] = {u64(CaptureSize) * CaptureSize * 8,  // colour RGBA16F
+                                 u64(CaptureSize) * CaptureSize * 4,  // depth R32F
+                                 u64(CaptureSize) * CaptureSize * 4,  // motion RG16F
+                                 u64(CaptureSize) * CaptureSize * 8}; // output RGBA16F
+constexpr u64 CaptureFrameBytes =
+    CaptureBytes[0] + CaptureBytes[1] + CaptureBytes[2] + CaptureBytes[3];
 
 struct Push {
     float clip_to_prev[16];
@@ -100,9 +119,10 @@ bool JitterWanted() {
 int JitterFlip() {
     int flip = g_jitter_flip.load(std::memory_order_relaxed);
     if (flip < 0) {
-        // SHADPS4_FARPOINT_DLAA_JITTER_FLIP=0-3 (bit 0: x, bit 1: y).
+        // SHADPS4_FARPOINT_DLAA_JITTER_FLIP=0-3 (bit 0: x, bit 1: y); y turned round unless
+        // set (the steadiest in the headset).
         const char* value = std::getenv("SHADPS4_FARPOINT_DLAA_JITTER_FLIP");
-        flip = value != nullptr && value[0] >= '0' && value[0] <= '3' ? value[0] - '0' : 0;
+        flip = value != nullptr && value[0] >= '0' && value[0] <= '3' ? value[0] - '0' : 2;
         int expected = -1;
         g_jitter_flip.compare_exchange_strong(expected, flip, std::memory_order_relaxed);
         flip = g_jitter_flip.load(std::memory_order_relaxed);
@@ -112,6 +132,18 @@ int JitterFlip() {
 
 void SetJitterFlip(int flip) {
     g_jitter_flip.store(flip & 3, std::memory_order_relaxed);
+}
+
+float Sharpening() {
+    return g_sharpening.load(std::memory_order_relaxed);
+}
+
+void SetSharpening(float amount) {
+    g_sharpening.store(std::clamp(amount, 0.0f, 1.0f), std::memory_order_relaxed);
+}
+
+void RequestCapture() {
+    g_capture_requests.fetch_add(1, std::memory_order_relaxed);
 }
 
 std::vector<std::string> InstanceExtensions() {
@@ -153,6 +185,22 @@ struct Pass::Helper {
     }
 };
 
+struct Pass::Capture {
+    vk::Buffer buffer;
+    vk::DeviceMemory memory;
+    u8* mapped{};
+    u32 frames{};
+    u32 crop_x{};
+    u32 crop_y{};
+    u32 eye_width{};
+    u32 eye_height{};
+    std::vector<u8> views;         ///< 0xE00 bytes a frame
+    std::vector<std::string> rows; ///< frames.csv
+    std::filesystem::path folder;
+    std::atomic<bool> writing{false};
+    std::jthread writer;
+};
+
 namespace {
 
 s64 NowMs() {
@@ -167,6 +215,7 @@ Pass::Pass(const Instance& instance_, Scheduler& scheduler_, Runtime& runtime_)
     : instance{instance_}, scheduler{scheduler_}, runtime{runtime_},
       device{instance_.GetDevice()}, family{instance_.GetGraphicsQueueFamilyIndex()} {
     CreatePipeline();
+    CreateSharpenPipeline();
 }
 
 // (Images and semaphores go with the device at the end; nothing still queued may be waited for
@@ -240,6 +289,248 @@ void Pass::CreatePipeline() {
                 .layout = pipeline_layout.get(),
             }));
     device.destroyShaderModule(module);
+}
+
+void Pass::CreateSharpenPipeline() {
+    const std::array bindings{
+        vk::DescriptorSetLayoutBinding{
+            .binding = 0,
+            .descriptorType = vk::DescriptorType::eStorageImage,
+            .descriptorCount = 1,
+            .stageFlags = vk::ShaderStageFlagBits::eCompute,
+        },
+        vk::DescriptorSetLayoutBinding{
+            .binding = 1,
+            .descriptorType = vk::DescriptorType::eStorageImage,
+            .descriptorCount = 1,
+            .stageFlags = vk::ShaderStageFlagBits::eCompute,
+        },
+    };
+    sharpen_set_layout =
+        Check<"Farpoint DLAA sharpening set layout">(device.createDescriptorSetLayoutUnique({
+            .flags = vk::DescriptorSetLayoutCreateFlagBits::ePushDescriptor,
+            .bindingCount = static_cast<u32>(bindings.size()),
+            .pBindings = bindings.data(),
+        }));
+    const vk::PushConstantRange push_range{
+        .stageFlags = vk::ShaderStageFlagBits::eCompute,
+        .offset = 0,
+        .size = sizeof(SharpenPush),
+    };
+    sharpen_layout = Check<"Farpoint DLAA sharpening layout">(device.createPipelineLayoutUnique({
+        .setLayoutCount = 1,
+        .pSetLayouts = &sharpen_set_layout.get(),
+        .pushConstantRangeCount = 1,
+        .pPushConstantRanges = &push_range,
+    }));
+    const auto module = CompileSPV(FARPOINT_CAS_COMP, device);
+    ASSERT(module);
+    SetObjectName(device, module, "farpoint_cas.comp");
+    sharpen_pipeline = Check<"Farpoint DLAA sharpening pipeline">(
+        device.createComputePipelineUnique({}, vk::ComputePipelineCreateInfo{
+                                                   .stage{
+                                                       .stage = vk::ShaderStageFlagBits::eCompute,
+                                                       .module = module,
+                                                       .pName = "main",
+                                                   },
+                                                   .layout = sharpen_layout.get(),
+                                               }));
+    device.destroyShaderModule(module);
+}
+
+bool Pass::StartCapture(u32 eye_width, u32 eye_height) {
+    if (eye_width < CaptureSize || eye_height < CaptureSize) {
+        return false;
+    }
+    auto c = std::make_unique<Capture>();
+    const vk::DeviceSize size = vk::DeviceSize(CaptureFrames) * CaptureFrameBytes;
+    const auto [buffer_result, buffer] = device.createBuffer(vk::BufferCreateInfo{
+        .size = size,
+        .usage = vk::BufferUsageFlagBits::eTransferDst,
+        .sharingMode = vk::SharingMode::eExclusive,
+    });
+    if (buffer_result != vk::Result::eSuccess) {
+        return false;
+    }
+    const vk::MemoryRequirements needs = device.getBufferMemoryRequirements(buffer);
+    const vk::PhysicalDeviceMemoryProperties properties =
+        instance.GetPhysicalDevice().getMemoryProperties();
+    constexpr vk::MemoryPropertyFlags Visible =
+        vk::MemoryPropertyFlagBits::eHostVisible | vk::MemoryPropertyFlagBits::eHostCoherent;
+    u32 type = properties.memoryTypeCount;
+    for (const bool cached : {true, false}) {
+        for (u32 i = 0; i < properties.memoryTypeCount && type == properties.memoryTypeCount; ++i) {
+            const auto flags = properties.memoryTypes[i].propertyFlags;
+            if ((needs.memoryTypeBits & (1u << i)) != 0 && (flags & Visible) == Visible &&
+                (!cached || (flags & vk::MemoryPropertyFlagBits::eHostCached))) {
+                type = i;
+            }
+        }
+    }
+    vk::DeviceMemory memory;
+    void* mapped = nullptr;
+    bool ok = type < properties.memoryTypeCount;
+    if (ok) {
+        const auto [memory_result, allocated] = device.allocateMemory(
+            vk::MemoryAllocateInfo{.allocationSize = needs.size, .memoryTypeIndex = type});
+        ok = memory_result == vk::Result::eSuccess;
+        memory = allocated;
+    }
+    ok = ok && device.bindBufferMemory(buffer, memory, 0) == vk::Result::eSuccess;
+    if (ok) {
+        const auto [map_result, pointer] = device.mapMemory(memory, 0, size);
+        ok = map_result == vk::Result::eSuccess;
+        mapped = pointer;
+    }
+    if (!ok) {
+        device.destroyBuffer(buffer);
+        if (memory) {
+            device.freeMemory(memory);
+        }
+        return false;
+    }
+    c->buffer = buffer;
+    c->memory = memory;
+    c->mapped = static_cast<u8*>(mapped);
+    c->eye_width = eye_width;
+    c->eye_height = eye_height;
+    c->crop_x = (eye_width - CaptureSize) / 2;
+    c->crop_y = (eye_height - CaptureSize) / 2;
+    c->views.resize(size_t(CaptureFrames) * 0xE00);
+    c->folder = Common::FS::GetUserPath(Common::FS::PathType::UserDir) / "captures" /
+                fmt::format("dlaa-{}-{}", ++captures_made, NowMs());
+    capture = std::move(c);
+    LOG_INFO(Render_Vulkan,
+             "Farpoint DLAA: capture started: the left eye's centre {}x{}, {} frames ({} MB)",
+             CaptureSize, CaptureSize, CaptureFrames, size >> 20);
+    return true;
+}
+
+/// The left eye's colour, depth and motion patch for this frame of a capture (all three in the
+/// General layout, just written by the motion pass).
+void Pass::CaptureInputs(vk::CommandBuffer cmdbuf, const EyeImages& e, const Camera& camera) {
+    Capture& c = *capture;
+    const u64 base = u64(c.frames) * CaptureFrameBytes;
+    const vk::MemoryBarrier2 written{
+        .srcStageMask = vk::PipelineStageFlagBits2::eComputeShader,
+        .srcAccessMask = vk::AccessFlagBits2::eShaderWrite,
+        .dstStageMask = vk::PipelineStageFlagBits2::eTransfer,
+        .dstAccessMask = vk::AccessFlagBits2::eTransferRead,
+    };
+    cmdbuf.pipelineBarrier2(
+        vk::DependencyInfo{.memoryBarrierCount = 1, .pMemoryBarriers = &written});
+    const Kind kinds[3] = {Color, Depth, Motion};
+    u64 offset = base;
+    for (const Kind kind : kinds) {
+        cmdbuf.copyImageToBuffer(
+            e.images[kind].image, vk::ImageLayout::eGeneral, c.buffer,
+            vk::BufferImageCopy{
+                .bufferOffset = offset,
+                .imageSubresource{.aspectMask = vk::ImageAspectFlagBits::eColor, .layerCount = 1},
+                .imageOffset = {static_cast<s32>(c.crop_x), static_cast<s32>(c.crop_y), 0},
+                .imageExtent = {CaptureSize, CaptureSize, 1},
+            });
+        offset += CaptureBytes[kind == Color ? 0 : kind == Depth ? 1 : 2];
+    }
+    if (camera.view != nullptr) {
+        const u8* view = reinterpret_cast<const u8*>(camera.view);
+        std::copy(view, view + 0xE00, c.views.begin() + c.frames * 0xE00);
+    }
+    std::string row =
+        fmt::format("{},{},{},{:.6f},{:.6f},{},{:.3f}", c.frames, NowMs(), camera.reset ? 1 : 0,
+                    camera.jitter_x, camera.jitter_y, JitterFlip(), Sharpening());
+    for (const float value : camera.clip_to_prev) {
+        row += fmt::format(",{:.9g}", value);
+    }
+    c.rows.push_back(std::move(row));
+}
+
+/// The left eye's DLAA output patch for this frame of a capture; the capture ends (and is
+/// written out on a thread of its own) after its last frame.
+void Pass::CaptureOutput(vk::CommandBuffer cmdbuf, const SharedImage& output,
+                         vk::ImageLayout layout) {
+    Capture& c = *capture;
+    const u64 offset =
+        u64(c.frames) * CaptureFrameBytes + CaptureBytes[0] + CaptureBytes[1] + CaptureBytes[2];
+    cmdbuf.copyImageToBuffer(
+        output.image, layout, c.buffer,
+        vk::BufferImageCopy{
+            .bufferOffset = offset,
+            .imageSubresource{.aspectMask = vk::ImageAspectFlagBits::eColor, .layerCount = 1},
+            .imageOffset = {static_cast<s32>(c.crop_x), static_cast<s32>(c.crop_y), 0},
+            .imageExtent = {CaptureSize, CaptureSize, 1},
+        });
+    if (++c.frames < CaptureFrames) {
+        return;
+    }
+    const vk::MemoryBarrier2 to_host{
+        .srcStageMask = vk::PipelineStageFlagBits2::eTransfer,
+        .srcAccessMask = vk::AccessFlagBits2::eTransferWrite,
+        .dstStageMask = vk::PipelineStageFlagBits2::eHost,
+        .dstAccessMask = vk::AccessFlagBits2::eHostRead,
+    };
+    cmdbuf.pipelineBarrier2(
+        vk::DependencyInfo{.memoryBarrierCount = 1, .pMemoryBarriers = &to_host});
+    LOG_INFO(Render_Vulkan, "Farpoint DLAA: capture of {} frames taken; writing it to {}",
+             CaptureFrames, c.folder.string());
+    // (One wait for the GPU, once: the frames are in the buffer when it is done.)
+    scheduler.Finish();
+    c.writing.store(true);
+    const vk::Device dev = device;
+    c.writer = std::jthread([&c, dev] {
+        Common::SetCurrentThreadName("shadPS4:FarpointDlssCapture");
+        std::error_code error;
+        std::filesystem::create_directories(c.folder, error);
+        static constexpr const char* Files[4] = {"colour.bin", "depth.bin", "motion.bin",
+                                                 "output.bin"};
+        u64 within = 0;
+        for (u32 kind = 0; kind < 4; ++kind) {
+            std::ofstream file{c.folder / Files[kind], std::ios::binary};
+            for (u32 frame = 0; frame < CaptureFrames; ++frame) {
+                file.write(reinterpret_cast<const char*>(c.mapped + u64(frame) * CaptureFrameBytes +
+                                                         within),
+                           static_cast<std::streamsize>(CaptureBytes[kind]));
+            }
+            within += CaptureBytes[kind];
+        }
+        {
+            std::ofstream file{c.folder / "view.bin", std::ios::binary};
+            file.write(reinterpret_cast<const char*>(c.views.data()),
+                       static_cast<std::streamsize>(c.views.size()));
+        }
+        {
+            std::ofstream file{c.folder / "frames.csv"};
+            file << "frame,time_ms,reset,jitter_x,jitter_y,jitter_flip,sharpening";
+            for (int i = 0; i < 16; ++i) {
+                file << ",clip_to_prev_" << i;
+            }
+            file << "\n";
+            for (const std::string& row : c.rows) {
+                file << row << "\n";
+            }
+        }
+        {
+            std::ofstream file{c.folder / "info.txt"};
+            file << "Farpoint DLAA capture: the left eye, " << CaptureFrames
+                 << " consecutive frames\n"
+                 << "eye " << c.eye_width << "x" << c.eye_height << ", patch " << CaptureSize << "x"
+                 << CaptureSize << " at " << c.crop_x << "," << c.crop_y << " (eye pixels)\n"
+                 << "colour.bin: RGBA16F, the HDR scene colour given to DLAA\n"
+                 << "depth.bin: R32F, the scene depth (reversed: 1 near, 0 far)\n"
+                 << "motion.bin: RG16F, previous minus current position, eye pixels\n"
+                 << "output.bin: RGBA16F, DLAA's picture (before sharpening)\n"
+                 << "view.bin: UE4's View buffer of each frame, 0xE00 bytes each\n"
+                 << "motion: x to the right, y down (image rows)\n"
+                 << "frames.csv: jitter in pixels as the game set it (TemporalAAParams.zw); "
+                    "DLAA is told it with jitter_flip applied (bit 0: x negated, bit 1: y "
+                    "negated); ClipToPrevClip row-major (row vector times matrix)\n";
+        }
+        dev.unmapMemory(c.memory);
+        dev.destroyBuffer(c.buffer);
+        dev.freeMemory(c.memory);
+        LOG_INFO(Render_Vulkan, "Farpoint DLAA: capture written to {}", c.folder.string());
+        c.writing.store(false);
+    });
 }
 
 bool Pass::MakeShared(SharedImage& image, vk::Format format, vk::ImageUsageFlags usage,
@@ -359,10 +650,11 @@ bool Pass::CreateImages(u32 new_width, u32 new_height) {
     const vk::ImageUsageFlags storage =
         vk::ImageUsageFlagBits::eStorage | vk::ImageUsageFlagBits::eSampled;
     // (The helper makes the same images to take these over: farpoint_dlss_protocol.h.)
+    // (Transfer source on all of them: a capture copies them out.)
     const vk::ImageUsageFlags usages[Kinds] = {
         storage | vk::ImageUsageFlagBits::eTransferSrc | vk::ImageUsageFlagBits::eTransferDst,
-        storage,
-        storage,
+        storage | vk::ImageUsageFlagBits::eTransferSrc,
+        storage | vk::ImageUsageFlagBits::eTransferSrc,
         storage | vk::ImageUsageFlagBits::eTransferSrc,
     };
     for (EyeImages& e : eyes) {
@@ -692,6 +984,33 @@ bool Pass::Apply(int eye, u32 eye_width, u32 eye_height, VideoCore::Image& scene
         }
     }
     g_jitter_wanted.store(mode == 1, std::memory_order_relaxed);
+    if (const u32 requests = g_capture_requests.load(std::memory_order_relaxed);
+        requests != capture_requests_seen && eye == 0) {
+        capture_requests_seen = requests;
+        if (mode != 1) {
+            LOG_WARNING(Render_Vulkan, "Farpoint DLAA: a capture needs DLAA on");
+        } else if (capture && capture->writing.load()) {
+            LOG_WARNING(Render_Vulkan, "Farpoint DLAA: the last capture is still being written");
+        } else {
+            if (capture && capture->frames < CaptureFrames) {
+                // One left unfinished (DLAA was turned off during it): its buffer is let go once
+                // the GPU is done with it, and a new one started.
+                LOG_INFO(Render_Vulkan, "Farpoint DLAA: unfinished capture ({} frames) dropped",
+                         capture->frames);
+                scheduler.EndRendering();
+                scheduler.Finish();
+                device.unmapMemory(capture->memory);
+                device.destroyBuffer(capture->buffer);
+                device.freeMemory(capture->memory);
+            }
+            capture.reset();
+            if (!StartCapture(eye_width, eye_height)) {
+                LOG_ERROR(Render_Vulkan, "Farpoint DLAA: no memory for a capture");
+            }
+        }
+    }
+    const bool capturing = mode == 1 && eye == 0 && capture && !capture->writing.load() &&
+                           capture->frames < CaptureFrames;
 
     scheduler.EndRendering();
     runtime.Transit(&scene, vk::ImageLayout::eTransferSrcOptimal,
@@ -784,17 +1103,22 @@ bool Pass::Apply(int eye, u32 eye_width, u32 eye_height, VideoCore::Image& scene
     cmdbuf.dispatch((eye_width + 7) / 8, (eye_height + 7) / 8, 1);
 
     vk::Image result = color.image;
+    vk::ImageLayout output_layout = vk::ImageLayout::eTransferSrcOptimal;
     if (mode == 2) {
         Barrier(cmdbuf, color.image, vk::ImageLayout::eGeneral,
                 vk::ImageLayout::eTransferSrcOptimal, Compute, vk::AccessFlagBits2::eShaderWrite,
                 Transfer, vk::AccessFlagBits2::eTransferRead);
     } else {
+        if (capturing) {
+            CaptureInputs(cmdbuf, e, camera);
+        }
         // The inputs to the helper; its output image goes to it as well the first time.
-        Give(cmdbuf, color, vk::ImageLayout::eGeneral, Compute, ShaderRw);
-        Give(cmdbuf, motion, vk::ImageLayout::eGeneral, Compute,
-             vk::AccessFlagBits2::eShaderWrite);
-        Give(cmdbuf, depth_copy, vk::ImageLayout::eGeneral, Compute,
-             vk::AccessFlagBits2::eShaderWrite);
+        constexpr auto Read = vk::AccessFlagBits2::eShaderRead | vk::AccessFlagBits2::eTransferRead;
+        Give(cmdbuf, color, vk::ImageLayout::eGeneral, Compute | Transfer, ShaderRw | Read);
+        Give(cmdbuf, motion, vk::ImageLayout::eGeneral, Compute | Transfer,
+             vk::AccessFlagBits2::eShaderWrite | Read);
+        Give(cmdbuf, depth_copy, vk::ImageLayout::eGeneral, Compute | Transfer,
+             vk::AccessFlagBits2::eShaderWrite | Read);
         if (!output.external) {
             Give(cmdbuf, output, vk::ImageLayout::eGeneral, vk::PipelineStageFlagBits2::eNone,
                  vk::AccessFlagBits2::eNone);
@@ -836,9 +1160,60 @@ bool Pass::Apply(int eye, u32 eye_width, u32 eye_height, VideoCore::Image& scene
         e.reset = false;
 
         cmdbuf = scheduler.CommandBuffer();
-        Take(cmdbuf, output, vk::ImageLayout::eTransferSrcOptimal, Transfer,
-             vk::AccessFlagBits2::eTransferRead);
-        result = output.image;
+        const float sharpness = Sharpening();
+        if (sharpness > 0.0f) {
+            // Sharpened into the colour image (the helper is done with it), which is then
+            // what goes back into the scene.
+            Take(cmdbuf, output, vk::ImageLayout::eGeneral, Compute | Transfer,
+                 vk::AccessFlagBits2::eShaderRead | vk::AccessFlagBits2::eTransferRead);
+            Take(cmdbuf, color, vk::ImageLayout::eGeneral, Compute,
+                 vk::AccessFlagBits2::eShaderWrite);
+            output_layout = vk::ImageLayout::eGeneral;
+            const std::array sharpen_infos{
+                vk::DescriptorImageInfo{.imageView = output.view,
+                                        .imageLayout = vk::ImageLayout::eGeneral},
+                vk::DescriptorImageInfo{.imageView = color.view,
+                                        .imageLayout = vk::ImageLayout::eGeneral},
+            };
+            const std::array sharpen_writes{
+                vk::WriteDescriptorSet{
+                    .dstBinding = 0,
+                    .descriptorCount = 1,
+                    .descriptorType = vk::DescriptorType::eStorageImage,
+                    .pImageInfo = &sharpen_infos[0],
+                },
+                vk::WriteDescriptorSet{
+                    .dstBinding = 1,
+                    .descriptorCount = 1,
+                    .descriptorType = vk::DescriptorType::eStorageImage,
+                    .pImageInfo = &sharpen_infos[1],
+                },
+            };
+            const SharpenPush sharpen_push{
+                .size = {static_cast<s32>(eye_width), static_cast<s32>(eye_height)},
+                .sharpness = sharpness,
+            };
+            cmdbuf.bindPipeline(vk::PipelineBindPoint::eCompute, sharpen_pipeline.get());
+            cmdbuf.pushDescriptorSetKHR(vk::PipelineBindPoint::eCompute, sharpen_layout.get(), 0,
+                                        sharpen_writes);
+            cmdbuf.pushConstants(sharpen_layout.get(), vk::ShaderStageFlagBits::eCompute, 0,
+                                 sizeof(SharpenPush), &sharpen_push);
+            cmdbuf.dispatch((eye_width + 7) / 8, (eye_height + 7) / 8, 1);
+            Barrier(cmdbuf, color.image, vk::ImageLayout::eGeneral,
+                    vk::ImageLayout::eTransferSrcOptimal, Compute,
+                    vk::AccessFlagBits2::eShaderWrite, Transfer,
+                    vk::AccessFlagBits2::eTransferRead);
+            result = color.image;
+        } else {
+            Take(cmdbuf, output, vk::ImageLayout::eTransferSrcOptimal, Transfer,
+                 vk::AccessFlagBits2::eTransferRead);
+            output_layout = vk::ImageLayout::eTransferSrcOptimal;
+            result = output.image;
+        }
+        if (capturing) {
+            CaptureOutput(cmdbuf, output, output_layout);
+            cmdbuf = scheduler.CommandBuffer();
+        }
     }
 
     runtime.Transit(&scene, vk::ImageLayout::eTransferDstOptimal, Transfer,
@@ -855,8 +1230,8 @@ bool Pass::Apply(int eye, u32 eye_width, u32 eye_height, VideoCore::Image& scene
                      });
     if (mode == 1) {
         // Back to the helper for the next frame.
-        Give(cmdbuf, output, vk::ImageLayout::eTransferSrcOptimal, Transfer,
-             vk::AccessFlagBits2::eTransferRead);
+        Give(cmdbuf, output, output_layout, Compute | Transfer,
+             vk::AccessFlagBits2::eShaderRead | vk::AccessFlagBits2::eTransferRead);
     }
     // Back to what the tone mapper's draw had asked for.
     runtime.Transit(&scene, vk::ImageLayout::eShaderReadOnlyOptimal,

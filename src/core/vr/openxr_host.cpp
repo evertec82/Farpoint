@@ -15,6 +15,7 @@
 #include <filesystem>
 #include <fstream>
 #include <mutex>
+#include <optional>
 #include <thread>
 
 #include <windows.h>
@@ -51,6 +52,13 @@
 #include <openxr/openxr_platform.h>
 
 #include "core/vr/openxr_view.h"
+
+namespace Vulkan::FarpointDlss { // video_core/renderer_vulkan/vk_farpoint_dlss.cpp
+int Mode();
+void SetMode(int mode);
+float Sharpening();
+void SetSharpening(float amount);
+} // namespace Vulkan::FarpointDlss
 
 namespace Core::Vr {
 
@@ -400,17 +408,22 @@ struct OpenXrHost::Impl {
     std::array<vk::Fence, NumCommandBuffers> fences;
     u32 next_command_buffer{};
 
-    // The smooth turning speed and its menu (Insert; see UpdateTurnMenu). The menu is a quad
-    // layer of its own before the eyes, drawn on the CPU.
+    // The VR settings (smooth turning speed, anti-aliasing, sharpening) and their menu
+    // (Insert; see UpdateTurnMenu). The menu is a quad layer of its own before the eyes, drawn
+    // on the CPU.
     int turn_percent{MenuPanel::GamePercent};
-    bool turn_loaded{};
+    bool dlaa_saved{};
+    int sharpen_percent{};
+    MenuPanel::Row menu_row{MenuPanel::Row::TurnSpeed};
+    int menu_seen_mode{-1};
+    bool settings_loaded{};
     Clock::time_point turn_before;
     bool turn_before_valid{};
     bool menu_open{};
     bool menu_dirty{true};
     bool menu_uploaded{};
     bool menu_failed{};
-    std::array<bool, 3> menu_keys{}; // Insert, left arrow, right arrow
+    std::array<bool, 5> menu_keys{}; // Insert, left, right, up, down arrows
     Clock::time_point menu_repeat_at;
     XrSwapchain menu_swapchain{XR_NULL_HANDLE};
     std::vector<XrSwapchainImageVulkanKHR> menu_images;
@@ -1623,34 +1636,73 @@ struct OpenXrHost::Impl {
         return true;
     }
 
-    // --- smooth turning speed ----------------------------------------------------------------
+    // --- VR settings ------------------------------------------------------------------------
 
-    static std::filesystem::path TurnSpeedPath() {
-        return Common::FS::GetUserPath(Common::FS::PathType::UserDir) / "vr_turn_speed.json";
+    static std::filesystem::path SettingsPath() {
+        return Common::FS::GetUserPath(Common::FS::PathType::UserDir) / "vr_settings.json";
     }
 
-    void LoadTurnSpeed() {
-        turn_loaded = true;
-        if (std::ifstream file{TurnSpeedPath()}; file) {
-            const auto json = nlohmann::json::parse(file, nullptr, false);
-            if (const auto it = json.is_object() ? json.find("percent") : json.end();
+    /// vr_settings.json: {"turn_percent", "anti_aliasing": "dlaa" or "fxaa",
+    /// "sharpen_percent"}. Without it, the speed of vr_turn_speed.json (the turning menu's file
+    /// before the anti-aliasing and sharpening joined it). SHADPS4_FARPOINT_DLAA, when set,
+    /// chooses the anti-aliasing at start over the file.
+    void LoadSettings() {
+        settings_loaded = true;
+        const auto read = [](const std::filesystem::path& path) {
+            std::ifstream file{path};
+            return file ? nlohmann::json::parse(file, nullptr, false) : nlohmann::json{};
+        };
+        const auto number = [](const nlohmann::json& json, const char* key) -> std::optional<int> {
+            if (const auto it = json.is_object() ? json.find(key) : json.end();
                 it != json.end() && it->is_number()) {
-                const int percent = it->get<int>();
-                turn_percent = std::clamp(
-                    (percent + MenuPanel::StepPercent / 2) / MenuPanel::StepPercent *
-                        MenuPanel::StepPercent,
-                    MenuPanel::MinPercent, MenuPanel::MaxPercent);
+                return it->get<int>();
             }
+            return std::nullopt;
+        };
+        const auto stepped = [](int value, int step, int low, int high) {
+            return std::clamp((value + step / 2) / step * step, low, high);
+        };
+        nlohmann::json json = read(SettingsPath());
+        std::optional<int> percent = number(json, "turn_percent");
+        if (!json.is_object()) {
+            percent = number(
+                read(Common::FS::GetUserPath(Common::FS::PathType::UserDir) / "vr_turn_speed.json"),
+                "percent");
         }
+        if (percent) {
+            turn_percent = stepped(*percent, MenuPanel::StepPercent, MenuPanel::MinPercent,
+                                   MenuPanel::MaxPercent);
+        }
+        if (const auto it = json.is_object() ? json.find("anti_aliasing") : json.end();
+            it != json.end() && it->is_string()) {
+            dlaa_saved = it->get<std::string>() == "dlaa";
+        }
+        if (const auto sharpen = number(json, "sharpen_percent")) {
+            sharpen_percent =
+                stepped(*sharpen, MenuPanel::SharpenStepPercent, 0, MenuPanel::MaxSharpenPercent);
+        }
+        if (std::getenv("SHADPS4_FARPOINT_DLAA") == nullptr) {
+            Vulkan::FarpointDlss::SetMode(dlaa_saved ? 1 : 0);
+        }
+        Vulkan::FarpointDlss::SetSharpening(static_cast<float>(sharpen_percent) / 100.0f);
         LOG_INFO(Core_Vr,
-                 "Smooth turning: {}% of the game's own speed (Insert opens the menu, the left "
-                 "and right arrows change it)",
-                 turn_percent);
+                 "VR settings: smooth turning {}% of the game's own speed, anti-aliasing {}, "
+                 "sharpening {}% (Insert opens the menu)",
+                 turn_percent, Vulkan::FarpointDlss::Mode() == 0 ? "the game's FXAA" : "DLAA",
+                 sharpen_percent);
     }
 
-    void SaveTurnSpeed() const {
-        std::ofstream file{TurnSpeedPath()};
-        file << nlohmann::json{{"percent", turn_percent}}.dump() << "\n";
+    void SaveSettings() {
+        const int mode = Vulkan::FarpointDlss::Mode();
+        if (mode != 2) {
+            dlaa_saved = mode == 1;
+        }
+        std::ofstream file{SettingsPath()};
+        file << nlohmann::json{{"turn_percent", turn_percent},
+                               {"anti_aliasing", dlaa_saved ? "dlaa" : "fxaa"},
+                               {"sharpen_percent", sharpen_percent}}
+                    .dump()
+             << "\n";
     }
 
     /// What the title is told of the right stick's left and right, for the speed chosen in the
@@ -1674,8 +1726,8 @@ struct OpenXrHost::Impl {
                 : 0.0f;
         turn_before = now;
         turn_before_valid = true;
-        if (!turn_loaded) {
-            LoadTurnSpeed();
+        if (!settings_loaded) {
+            LoadSettings();
         }
         const float size = std::min(std::abs(stick), 1.0f);
         if (turn_percent == MenuPanel::GamePercent || size <= dead_zone) {
@@ -1691,38 +1743,50 @@ struct OpenXrHost::Impl {
         return stick;
     }
 
-    /// Insert opens and closes the menu, the left and right arrows change the speed while it
-    /// is open (held, they go on changing it). SHADPS4_XR_TURN_MENU=0: no menu, and the
-    /// title's own speed.
+    /// Insert opens and closes the menu; while it is open, the up and down arrows choose a
+    /// row and the left and right arrows change it (held, they go on changing it).
+    /// SHADPS4_XR_TURN_MENU=0: no menu (the saved settings still apply).
     void UpdateTurnMenu() {
         static const bool enabled = [] {
             const bool on = EnvFlag("SHADPS4_XR_TURN_MENU", true);
             if (!on) {
-                LOG_INFO(Core_Vr, "Smooth turning: the game's own speed, no menu");
+                LOG_INFO(Core_Vr, "VR settings: no menu");
             }
             return on;
         }();
+        if (!settings_loaded) {
+            LoadSettings();
+        }
         if (!enabled) {
             return;
-        }
-        if (!turn_loaded) {
-            LoadTurnSpeed();
         }
         const auto down = [](int key) { return (GetAsyncKeyState(key) & 0x8000) != 0; };
         const bool insert = down(VK_INSERT);
         const bool left = down(VK_LEFT);
         const bool right = down(VK_RIGHT);
+        const bool up = down(VK_UP);
+        const bool down_arrow = down(VK_DOWN);
         if (insert && !menu_keys[0]) {
             menu_open = !menu_open;
             SetMenuOpen(menu_open);
             menu_dirty = true;
-            LOG_INFO(Core_Vr, "Smooth turning menu {}: {}%", menu_open ? "open" : "closed",
-                     turn_percent);
+            LOG_INFO(Core_Vr, "VR settings menu {}", menu_open ? "open" : "closed");
             if (!menu_open) {
-                SaveTurnSpeed();
+                SaveSettings();
             }
         }
         if (menu_open) {
+            constexpr int Rows = static_cast<int>(MenuPanel::Row::Count);
+            int row = static_cast<int>(menu_row);
+            if (up && !menu_keys[3]) {
+                row = std::max(row - 1, 0);
+            } else if (down_arrow && !menu_keys[4]) {
+                row = std::min(row + 1, Rows - 1);
+            }
+            if (row != static_cast<int>(menu_row)) {
+                menu_row = static_cast<MenuPanel::Row>(row);
+                menu_dirty = true;
+            }
             const auto now = Clock::now();
             int step = 0;
             if (right && !menu_keys[2]) {
@@ -1731,22 +1795,66 @@ struct OpenXrHost::Impl {
             } else if (left && !menu_keys[1]) {
                 step = -1;
                 menu_repeat_at = now + std::chrono::milliseconds{400};
-            } else if (left != right && now >= menu_repeat_at) {
+            } else if (left != right && now >= menu_repeat_at &&
+                       menu_row != MenuPanel::Row::AntiAliasing) {
                 step = right ? 1 : -1;
                 menu_repeat_at = now + std::chrono::milliseconds{90};
             }
-            const int wanted = std::clamp(turn_percent + step * MenuPanel::StepPercent,
-                                          MenuPanel::MinPercent, MenuPanel::MaxPercent);
-            if (wanted != turn_percent) {
-                turn_percent = wanted;
+            if (step != 0 && ChangeSetting(step)) {
                 menu_dirty = true;
-                SaveTurnSpeed();
+                SaveSettings();
+            }
+            const int mode = Vulkan::FarpointDlss::Mode();
+            if (mode != menu_seen_mode) {
+                menu_seen_mode = mode;
+                menu_dirty = true;
             }
             if (menu_dirty) {
                 UploadMenu();
             }
         }
-        menu_keys = {insert, left, right};
+        menu_keys = {insert, left, right, up, down_arrow};
+    }
+
+    /// One step of the chosen row, left (-1) or right (+1); whether anything changed.
+    bool ChangeSetting(int step) {
+        switch (menu_row) {
+        case MenuPanel::Row::TurnSpeed: {
+            const int wanted = std::clamp(turn_percent + step * MenuPanel::StepPercent,
+                                          MenuPanel::MinPercent, MenuPanel::MaxPercent);
+            if (wanted == turn_percent) {
+                return false;
+            }
+            turn_percent = wanted;
+            LOG_INFO(Core_Vr, "VR settings: smooth turning {}%", turn_percent);
+            return true;
+        }
+        case MenuPanel::Row::AntiAliasing: {
+            const int mode = Vulkan::FarpointDlss::Mode();
+            const int wanted = step > 0 ? 1 : 0;
+            if (wanted == mode) {
+                return false;
+            }
+            Vulkan::FarpointDlss::SetMode(wanted);
+            LOG_INFO(Core_Vr, "VR settings: anti-aliasing {}",
+                     wanted == 1 ? "DLAA" : "the game's FXAA");
+            return true;
+        }
+        case MenuPanel::Row::Sharpening: {
+            const int wanted = std::clamp(sharpen_percent + step * MenuPanel::SharpenStepPercent, 0,
+                                          MenuPanel::MaxSharpenPercent);
+            if (wanted == sharpen_percent) {
+                return false;
+            }
+            sharpen_percent = wanted;
+            Vulkan::FarpointDlss::SetSharpening(static_cast<float>(sharpen_percent) / 100.0f);
+            LOG_INFO(Core_Vr, "VR settings: sharpening {}%", sharpen_percent);
+            return true;
+        }
+        case MenuPanel::Row::Count:
+            break;
+        }
+        return false;
     }
 
     bool CreateMenuResources() {
@@ -1900,7 +2008,14 @@ struct OpenXrHost::Impl {
         if (device.waitForFences(menu_fence, true, 1'000'000'000) != vk::Result::eSuccess) {
             return;
         }
-        MenuPanel::Draw(menu_pixels, turn_percent, menu_format == vk::Format::eB8G8R8A8Srgb);
+        const MenuPanel::State state{
+            .turn_percent = turn_percent,
+            .anti_aliasing = static_cast<MenuPanel::AntiAliasing>(
+                std::clamp(Vulkan::FarpointDlss::Mode(), 0, 2)),
+            .sharpen_percent = sharpen_percent,
+            .selected = menu_row,
+        };
+        MenuPanel::Draw(menu_pixels, state, menu_format == vk::Format::eB8G8R8A8Srgb);
         std::memcpy(menu_mapped, menu_pixels.data(), menu_pixels.size());
 
         uint32_t image_index = 0;

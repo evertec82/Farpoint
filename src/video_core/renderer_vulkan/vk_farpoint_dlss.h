@@ -45,9 +45,18 @@ void SetMode(int mode);
 /// Whether the game should offset its camera by a sub-pixel amount each frame (UE4's temporal
 /// AA jitter; see vr_tracker.cpp): while DLAA runs, and only then.
 bool JitterWanted();
-/// Which way the offsets are told to DLAA: bit 0 turns x round, bit 1 y (Ctrl+Shift+H).
+/// Which way the offsets are told to DLAA: bit 0 turns x round, bit 1 y (Ctrl+Shift+H). The
+/// default, y turned round (2), was found the steadiest in the headset.
 int JitterFlip();
 void SetJitterFlip(int flip);
+
+/// Contrast adaptive sharpening of the DLAA picture, 0 (none) to 1 (the VR menu).
+float Sharpening();
+void SetSharpening(float amount);
+
+/// Ctrl+Shift+Y: 120 frames of the left eye's DLAA inputs and output (a 512x512 patch at the
+/// centre) and its camera, written to user\captures\dlaa-<n>, to measure the motion vectors.
+void RequestCapture();
 
 /// Vulkan extensions to enable for DLSS in the emulator's own instance and device: none, as
 /// DLSS has a device of its own in the helper.
@@ -64,6 +73,7 @@ public:
         float jitter_x;                     ///< pixels, as DLSS defines them
         float jitter_y;
         bool reset; ///< no usable history (first frame, a cut)
+        const float* view; ///< the eye's View buffer (0xE00 bytes), for a capture
     };
 
     /// Replaces eye `eye`'s half of `scene` (R16G16B16A16 float, both eyes side by side) before
@@ -94,8 +104,13 @@ private:
         bool reset{true};
     };
     struct Helper;
+    struct Capture;
 
     void CreatePipeline();
+    void CreateSharpenPipeline();
+    bool StartCapture(u32 eye_width, u32 eye_height);
+    void CaptureInputs(vk::CommandBuffer cmdbuf, const EyeImages& e, const Camera& camera);
+    void CaptureOutput(vk::CommandBuffer cmdbuf, const SharedImage& output, vk::ImageLayout layout);
     bool CreateImages(u32 width, u32 height);
     bool MakeShared(SharedImage& image, vk::Format format, vk::ImageUsageFlags usage, u32 width,
                     u32 height, const char* name);
@@ -121,6 +136,9 @@ private:
     vk::UniqueDescriptorSetLayout set_layout;
     vk::UniquePipelineLayout pipeline_layout;
     vk::UniquePipeline pipeline;
+    vk::UniqueDescriptorSetLayout sharpen_set_layout;
+    vk::UniquePipelineLayout sharpen_layout;
+    vk::UniquePipeline sharpen_pipeline;
 
     u32 width{};
     u32 height{};
@@ -135,6 +153,9 @@ private:
     u64 jobs{};
     std::atomic<u64> wait_for{0}; ///< the latest job; every submission waits for it
     std::unique_ptr<Helper> helper;
+    std::unique_ptr<Capture> capture;
+    u32 capture_requests_seen{};
+    u32 captures_made{};
 };
 
 } // namespace FarpointDlss

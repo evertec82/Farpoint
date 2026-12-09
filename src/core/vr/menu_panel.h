@@ -8,22 +8,39 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <string>
 #include <string_view>
 #include <vector>
 
 namespace Core::Vr::MenuPanel {
 
-/// The panel the headset shows for the smooth turning speed, drawn on the CPU: a picture of
-/// Width by Height, four bytes a pixel (red, green, blue, alpha), with the colour already
-/// multiplied by the alpha and encoded for an sRGB image.
+/// The VR settings panel the headset shows (smooth turning speed, anti-aliasing, sharpening),
+/// drawn on the CPU: a picture of Width by Height, four bytes a pixel (red, green, blue,
+/// alpha), with the colour already multiplied by the alpha and encoded for an sRGB image.
 constexpr int Width = 800;
-constexpr int Height = 200;
+constexpr int Height = 420;
 
-/// The lowest, highest and standard speed, and the step, in percent of the title's own.
+/// The lowest, highest and standard turning speed, and the step, in percent of the title's own.
 constexpr int MinPercent = 20;
 constexpr int MaxPercent = 300;
 constexpr int StepPercent = 10;
 constexpr int GamePercent = 100;
+
+/// Sharpening, in percent of the most there is, and its step.
+constexpr int MaxSharpenPercent = 100;
+constexpr int SharpenStepPercent = 5;
+
+enum class Row { TurnSpeed, AntiAliasing, Sharpening, Count };
+
+/// Anti-aliasing as FarpointDlss::Mode has it: the game's FXAA, DLAA, the motion view.
+enum class AntiAliasing { GameFxaa = 0, Dlaa = 1, MotionView = 2 };
+
+struct State {
+    int turn_percent{GamePercent};
+    AntiAliasing anti_aliasing{AntiAliasing::GameFxaa};
+    int sharpen_percent{};
+    Row selected{Row::TurnSpeed};
+};
 
 namespace Detail {
 
@@ -200,49 +217,119 @@ private:
 
 } // namespace Detail
 
-/// Draws the panel for a speed of `percent` into `pixels`. `bgra`: blue and red swapped, for
-/// an image in that order.
-inline void Draw(std::vector<uint8_t>& pixels, int percent, bool bgra) {
+/// Draws the panel for `state` into `pixels`. `bgra`: blue and red swapped, for an image in
+/// that order.
+inline void Draw(std::vector<uint8_t>& pixels, const State& state, bool bgra) {
     using Detail::Colour;
     Detail::Canvas canvas{pixels};
     constexpr Colour Back{0.08f, 0.08f, 0.08f, 0.68f};
     constexpr Colour Edge{0.78f, 0.78f, 0.78f, 0.85f};
+    constexpr Colour Chosen{0.36f, 0.68f, 1.0f, 0.16f};
+    constexpr Colour ChosenEdge{0.36f, 0.68f, 1.0f, 0.9f};
     constexpr Colour White{1.0f, 1.0f, 1.0f, 1.0f};
     constexpr Colour Grey{0.62f, 0.62f, 0.62f, 1.0f};
     constexpr Colour Track{0.30f, 0.30f, 0.30f, 0.95f};
     constexpr Colour Fill{0.36f, 0.68f, 1.0f, 1.0f};
+    constexpr Colour FillDim{0.36f, 0.52f, 0.70f, 1.0f};
 
     canvas.RoundRect(0.0f, 0.0f, Width, Height, 18.0f, Back);
     canvas.RoundRectEdge(0.0f, 0.0f, Width, Height, 18.0f, 3.0f, Edge);
+    canvas.CentredText(18, "VR SETTINGS", 4, White);
 
-    canvas.CentredText(18, "SMOOTH TURN SPEED", 4, White);
+    constexpr int RowTop = 62;
+    constexpr int RowStep = 104;
+    constexpr int RowHeight = 96;
+    constexpr float Left = 60.0f;
+    constexpr float Right = Width - 60.0f;
 
-    // The slider: arrows at its ends, a mark where the title's own speed is.
-    constexpr float Left = 92.0f;
-    constexpr float Right = Width - 92.0f;
-    constexpr float Middle = 92.0f;
-    const auto place = [&](int value) {
-        return Left + (Right - Left) * static_cast<float>(value - MinPercent) /
-                          static_cast<float>(MaxPercent - MinPercent);
+    const auto value_text = [&](int top, std::string_view text, Colour colour) {
+        canvas.Text(Width - 44 - Detail::Canvas::TextWidth(text, 3), top + 16, text, 3, colour);
     };
-    canvas.Text(40, static_cast<int>(Middle) - 14, "<", 4, percent > MinPercent ? White : Grey);
-    canvas.Text(Width - 40 - 20, static_cast<int>(Middle) - 14, ">", 4,
-                percent < MaxPercent ? White : Grey);
-    canvas.RoundRect(Left, Middle - 7.0f, Right, Middle + 7.0f, 7.0f, Track);
-    const float at = place(std::clamp(percent, MinPercent, MaxPercent));
-    canvas.RoundRect(Left, Middle - 7.0f, at, Middle + 7.0f, 7.0f, Fill);
-    const float game = place(GamePercent);
-    canvas.RoundRect(game - 2.0f, Middle - 16.0f, game + 2.0f, Middle + 16.0f, 2.0f, Grey);
-    canvas.Circle(at, Middle, 15.0f, White);
+    const auto slider = [&](int top, int value, int low, int high, int mark, Colour fill) {
+        const float middle = static_cast<float>(top) + 68.0f;
+        const auto place = [&](int v) {
+            return Left + (Right - Left) * static_cast<float>(std::clamp(v, low, high) - low) /
+                              static_cast<float>(high - low);
+        };
+        canvas.RoundRect(Left, middle - 6.0f, Right, middle + 6.0f, 6.0f, Track);
+        const float at = place(value);
+        canvas.RoundRect(Left, middle - 6.0f, at, middle + 6.0f, 6.0f, fill);
+        if (mark >= low) {
+            const float m = place(mark);
+            canvas.RoundRect(m - 2.0f, middle - 14.0f, m + 2.0f, middle + 14.0f, 2.0f, Grey);
+        }
+        canvas.Circle(at, middle, 13.0f, White);
+    };
+    const auto percent = [](int value) {
+        char text[16];
+        const int written = std::snprintf(text, sizeof(text), "%d%%", value);
+        return std::string(text, static_cast<size_t>(std::max(written, 0)));
+    };
 
-    char value[16];
-    const int written = std::snprintf(value, sizeof(value), "%d%%", percent);
-    canvas.CentredText(116, std::string_view{value, static_cast<size_t>(std::max(written, 0))}, 5,
-                       White);
-    canvas.CentredText(166,
-                       percent == GamePercent ? "THE GAME'S OWN SPEED    INSERT: CLOSE"
-                                              : "LEFT / RIGHT: CHANGE    INSERT: CLOSE",
-                       2, Grey);
+    for (int row = 0; row < static_cast<int>(Row::Count); ++row) {
+        const int top = RowTop + row * RowStep;
+        const bool selected = static_cast<int>(state.selected) == row;
+        if (selected) {
+            canvas.RoundRect(16.0f, top, Width - 16.0f, top + RowHeight, 12.0f, Chosen);
+            canvas.RoundRectEdge(16.0f, top, Width - 16.0f, top + RowHeight, 12.0f, 2.0f,
+                                 ChosenEdge);
+        }
+        const Colour label = selected ? White : Grey;
+        switch (static_cast<Row>(row)) {
+        case Row::TurnSpeed:
+            canvas.Text(44, top + 16, "SMOOTH TURN SPEED", 3, label);
+            value_text(top,
+                       state.turn_percent == GamePercent ? "100% (GAME'S OWN)"
+                                                         : percent(state.turn_percent),
+                       label);
+            slider(top, state.turn_percent, MinPercent, MaxPercent, GamePercent, Fill);
+            break;
+        case Row::AntiAliasing: {
+            canvas.Text(44, top + 16, "ANTI-ALIASING", 3, label);
+            if (state.anti_aliasing == AntiAliasing::MotionView) {
+                value_text(top, "MOTION VIEW", label);
+            }
+            constexpr std::array<std::string_view, 2> Names{"GAME'S FXAA", "DLAA"};
+            constexpr float PillWidth = 300.0f;
+            constexpr float Gap = 40.0f;
+            float x = (Width - 2.0f * PillWidth - Gap) / 2.0f;
+            for (int choice = 0; choice < 2; ++choice) {
+                const bool on = static_cast<int>(state.anti_aliasing) == choice;
+                const float y0 = static_cast<float>(top) + 48.0f;
+                const float y1 = y0 + 38.0f;
+                if (on) {
+                    canvas.RoundRect(x, y0, x + PillWidth, y1, 19.0f, Fill);
+                } else {
+                    canvas.RoundRect(x, y0, x + PillWidth, y1, 19.0f, Track);
+                }
+                const std::string_view name = Names[choice];
+                canvas.Text(
+                    static_cast<int>(x + (PillWidth - Detail::Canvas::TextWidth(name, 3)) / 2.0f),
+                    static_cast<int>(y0) + 9, name, 3, on ? White : Grey);
+                x += PillWidth + Gap;
+            }
+            break;
+        }
+        case Row::Sharpening: {
+            const bool with_dlaa = state.anti_aliasing != AntiAliasing::GameFxaa;
+            canvas.Text(44, top + 16, "SHARPENING", 3, label);
+            std::string value =
+                state.sharpen_percent == 0 ? std::string("OFF") : percent(state.sharpen_percent);
+            if (!with_dlaa) {
+                value += " (DLAA ONLY)";
+            }
+            value_text(top, value, label);
+            slider(top, state.sharpen_percent, 0, MaxSharpenPercent, -1,
+                   with_dlaa ? Fill : FillDim);
+            break;
+        }
+        case Row::Count:
+            break;
+        }
+    }
+
+    canvas.CentredText(Height - 32, "UP/DOWN: CHOOSE   LEFT/RIGHT: CHANGE   INSERT: CLOSE", 2,
+                       Grey);
 
     if (bgra) {
         for (size_t i = 0; i < pixels.size(); i += 4) {

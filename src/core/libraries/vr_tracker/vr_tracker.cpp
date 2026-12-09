@@ -55,6 +55,7 @@ void SetMode(int mode);
 bool JitterWanted();
 int JitterFlip();
 void SetJitterFlip(int flip);
+void RequestCapture();
 } // namespace Vulkan::FarpointDlss
 
 namespace Libraries::VrTracker {
@@ -1854,6 +1855,16 @@ static void Keys(u64 base) {
             Count(flip + 1);
         }
         h_was_down = h_down;
+        // Ctrl+Shift+Y: a capture of the DLAA inputs and output (see FarpointDlss), to measure
+        // the motion vectors.
+        static bool y_was_down = false;
+        const bool y_down = chord && (GetAsyncKeyState('Y') & 0x8000) != 0;
+        if (y_down && !y_was_down) {
+            Vulkan::FarpointDlss::RequestCapture();
+            LOG_INFO(Lib_VrTracker, "Farpoint: DLAA capture asked for");
+            Sound(true);
+        }
+        y_was_down = y_down;
 
         // The camera's sub-pixel offset a frame (UE4's temporal AA jitter), while DLAA runs and
         // only then. The game has the code; it runs it only for its own temporal AA (AA method

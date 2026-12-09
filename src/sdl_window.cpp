@@ -382,11 +382,13 @@ Uint32 wheelOffCallback(void* og_event, Uint32 timer_id, Uint32 interval) {
 void WindowSDL::OnKeyboardMouseInput(const SDL_Event* event) {
     using Libraries::Pad::OrbisPadButtonDataOffset;
 
-    // The left and right arrows work the headset's menu while it is open (see
-    // Core::Vr::MenuOpen): the title is not to take them for its own as well. (Only presses:
-    // letting go of one pressed before the menu opened still reaches it.)
+    // The arrows work the headset's menu while it is open (see Core::Vr::MenuOpen): the title
+    // is not to take them for its own as well. (Only presses: letting go of one pressed before
+    // the menu opened still reaches it.)
     if (event->type == SDL_EVENT_KEY_DOWN &&
-        (event->key.key == SDLK_LEFT || event->key.key == SDLK_RIGHT) && Core::Vr::MenuOpen()) {
+        (event->key.key == SDLK_LEFT || event->key.key == SDLK_RIGHT || event->key.key == SDLK_UP ||
+         event->key.key == SDLK_DOWN) &&
+        Core::Vr::MenuOpen()) {
         return;
     }
 

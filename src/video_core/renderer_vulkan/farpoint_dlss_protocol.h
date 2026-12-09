@@ -15,7 +15,8 @@
 namespace FarpointDlssProtocol {
 
 constexpr uint32_t Magic = 0x4c445046; // "FPDL"
-constexpr uint32_t Version = 1;
+/// 2: the depth and motion images are transfer sources too.
+constexpr uint32_t Version = 2;
 
 /// \\.\pipe\farpoint-dlss.<emulator process id>; the helper makes it, the emulator connects.
 constexpr const wchar_t* PipePrefix = L"\\\\.\\pipe\\farpoint-dlss.";
@@ -29,8 +30,8 @@ enum class Type : uint32_t {
 /// The images of one eye, in this order.
 enum Image : uint32_t {
     Color = 0,  ///< R16G16B16A16 float, sampled | storage | transfer src | transfer dst
-    Depth = 1,  ///< R32 float, sampled | storage
-    Motion = 2, ///< R16G16 float, sampled | storage
+    Depth = 1,  ///< R32 float, sampled | storage | transfer src
+    Motion = 2, ///< R16G16 float, sampled | storage | transfer src
     Output = 3, ///< R16G16B16A16 float, sampled | storage | transfer src
     ImagesPerEye = 4,
 };
