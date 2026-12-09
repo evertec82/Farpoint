@@ -184,6 +184,11 @@ private:
 
     std::unique_ptr<FarpointDlss::Pass> farpoint_dlss;
     VideoCore::ImageId farpoint_scene_id{}; ///< the scene colour the tone mapper reads
+    /// The frame's scene depth, as asked for by the largest depth target written this frame
+    /// (the tone mapper has no depth target set: it is looked up again from this).
+    VideoCore::TextureCache::ImageDesc farpoint_depth_desc{};
+    u64 farpoint_depth_area{};
+    bool farpoint_depth_valid{};
 };
 
 } // namespace Vulkan

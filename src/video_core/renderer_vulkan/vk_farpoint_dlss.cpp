@@ -413,7 +413,7 @@ void Pass::Off() {
     }
 }
 
-void Pass::Apply(int eye, u32 eye_width, u32 eye_height, VideoCore::Image& scene,
+bool Pass::Apply(int eye, u32 eye_width, u32 eye_height, VideoCore::Image& scene,
                  VideoCore::Image& depth, vk::ImageView depth_view, const Camera& camera) {
     int mode = Mode();
     if (mode != last_mode) {
@@ -425,10 +425,10 @@ void Pass::Apply(int eye, u32 eye_width, u32 eye_height, VideoCore::Image& scene
         }
     }
     if (mode == 0 || eye < 0 || eye > 1) {
-        return;
+        return false;
     }
     if (mode == 1 && (dlss_failed || !instance.HasFarpointDlssExtensions())) {
-        return;
+        return false;
     }
     if (scene.info.pixel_format != vk::Format::eR16G16B16A16Sfloat ||
         scene.info.size.width < eye_width * 2 || scene.info.size.height < eye_height ||
@@ -442,7 +442,7 @@ void Pass::Apply(int eye, u32 eye_width, u32 eye_height, VideoCore::Image& scene
                         vk::to_string(scene.info.pixel_format), depth.info.size.width,
                         depth.info.size.height, eye_width, eye_height);
         }
-        return;
+        return false;
     }
     if (eye_width != width || eye_height != height) {
         CreateImages(eye_width, eye_height);
@@ -628,6 +628,7 @@ void Pass::Apply(int eye, u32 eye_width, u32 eye_height, VideoCore::Image& scene
     runtime.Transit(&scene, vk::ImageLayout::eShaderReadOnlyOptimal, All,
                     vk::AccessFlagBits2::eShaderRead);
     runtime.FlushBarriers();
+    return have_result;
 }
 
 } // namespace Vulkan::FarpointDlss

@@ -54,7 +54,8 @@ public:
 
     /// Replaces eye `eye`'s half of `scene` (R16G16B16A16 float, both eyes side by side) before
     /// the tone mapper reads it. `depth` is the scene depth (both eyes). Outside rendering.
-    void Apply(int eye, u32 eye_width, u32 eye_height, VideoCore::Image& scene,
+    /// Whether the eye's picture was replaced.
+    bool Apply(int eye, u32 eye_width, u32 eye_height, VideoCore::Image& scene,
                VideoCore::Image& depth, vk::ImageView depth_view, const Camera& camera);
 
     /// Mode 0 this frame: said once, and the history is started anew when it comes back on.

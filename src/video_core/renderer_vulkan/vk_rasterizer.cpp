@@ -1195,6 +1195,15 @@ void Rasterizer::Draw(bool is_indexed, u32 index_offset) {
     }
 
     PrepareRenderState(pipeline);
+    if (db_desc.image_id && regs.depth_control.depth_enable &&
+        regs.depth_control.depth_write_enable && regs.depth_buffer.DepthValid()) {
+        const u64 area = u64(regs.depth_buffer.Pitch()) * regs.depth_buffer.Height();
+        if (area >= farpoint_depth_area) {
+            farpoint_depth_desc = db_desc.desc;
+            farpoint_depth_area = area;
+            farpoint_depth_valid = true;
+        }
+    }
     if (!BindResources(pipeline)) {
         return;
     }
@@ -1203,6 +1212,11 @@ void Rasterizer::Draw(bool is_indexed, u32 index_offset) {
     if (const int eye = DlssProbe::TonemapEye(); eye >= 0) {
         ApplyFarpointDlss(eye);
         DlssProbe::EndTonemap(eye);
+        if (eye == 1) {
+            // The next frame's scene depth is looked for anew.
+            farpoint_depth_valid = false;
+            farpoint_depth_area = 0;
+        }
     }
     const auto state = BeginRendering(pipeline);
 
@@ -1246,12 +1260,33 @@ void Rasterizer::ApplyFarpointDlss(int eye) {
     }
     const DlssProbe::Eye& view = DlssProbe::g_eyes[eye];
     const auto& regs = liverpool->regs;
+    // Every 10 s: how many eye frames were done, how many left as they were and why last.
     static u32 misses = 0;
+    static u32 done = 0;
+    static u32 left_alone = 0;
+    static const char* last_reason = "";
+    static auto period = std::chrono::steady_clock::now();
+    const auto summary = [&] {
+        const auto now = std::chrono::steady_clock::now();
+        if (now - period >= std::chrono::seconds{10}) {
+            period = now;
+            LOG_INFO(Render_Vulkan,
+                     "Farpoint DLAA, mode {}: in the last 10 s {} eye frames done, {} left as "
+                     "they were{}{}",
+                     FarpointDlss::Mode(), done, left_alone, left_alone != 0 ? " (last: " : "",
+                     left_alone != 0 ? fmt::format("{})", last_reason) : std::string{});
+            done = 0;
+            left_alone = 0;
+        }
+    };
     const auto miss = [&](const char* why) {
+        ++left_alone;
+        last_reason = why;
         if (misses++ < 16) {
             LOG_WARNING(Render_Vulkan, "Farpoint DLAA: {} eye left as it is: {}",
                         eye == 0 ? "left" : "right", why);
         }
+        summary();
     };
     if (!view.have_current) {
         return miss("no View buffer this frame");
@@ -1262,20 +1297,23 @@ void Rasterizer::ApplyFarpointDlss(int eye) {
     const float* v = view.current.data();
     const u32 eye_width = static_cast<u32>(v[0x770 / 4]);
     const u32 eye_height = static_cast<u32>(v[0x774 / 4]);
-    if (!regs.depth_buffer.DepthValid() || regs.depth_buffer.Pitch() < eye_width * 2) {
-        return miss("the depth target set is not the two-eye scene depth");
+    if (!farpoint_depth_valid) {
+        return miss("no depth target was written this frame");
     }
-    VideoCore::TextureCache::ImageDesc desc(regs.depth_buffer, regs.depth_view,
-                                            regs.depth_control,
-                                            regs.depth_htile_data_base.GetAddress(),
-                                            liverpool->last_db_extent);
+    if (farpoint_depth_desc.info.size.width < eye_width * 2 ||
+        farpoint_depth_desc.info.size.height < eye_height) {
+        return miss("the largest depth target written this frame is not the two-eye scene "
+                    "depth");
+    }
+    VideoCore::TextureCache::ImageDesc desc = farpoint_depth_desc;
     const auto depth_id = texture_cache.FindImage(desc);
     if (!depth_id) {
         return miss("the scene depth is not in the texture cache");
     }
     auto& depth = texture_cache.GetImage(depth_id);
-    if (!depth.info.props.is_depth) {
-        return miss("the depth target is not a depth image");
+    if (!depth.info.props.is_depth || depth.info.size.width < eye_width * 2 ||
+        depth.info.size.height < eye_height) {
+        return miss("the scene depth found is not a two-eye depth image");
     }
     VideoCore::ImageViewInfo view_info{};
     view_info.format = vk::Format::eR32Sfloat; // the depth aspect (see ImageView)
@@ -1289,7 +1327,12 @@ void Rasterizer::ApplyFarpointDlss(int eye) {
     camera.jitter_x = v[0x890 / 4 + 2];
     camera.jitter_y = v[0x890 / 4 + 3];
     camera.reset = DlssProbe::HistoryBroken(eye);
-    farpoint_dlss->Apply(eye, eye_width, eye_height, scene, depth, depth_view, camera);
+    if (farpoint_dlss->Apply(eye, eye_width, eye_height, scene, depth, depth_view, camera)) {
+        ++done;
+        summary();
+    } else {
+        miss("the pass did not run (see the lines above)");
+    }
 }
 
 void Rasterizer::DrawIndirect(bool is_indexed, VAddr arg_address, u32 offset, u32 stride,
