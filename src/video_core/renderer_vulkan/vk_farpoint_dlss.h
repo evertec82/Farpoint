@@ -8,6 +8,7 @@
 #include <memory>
 #include <optional>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "common/types.h"
@@ -65,8 +66,9 @@ void SetQuality(int quality);
 /// and upscaling not given up); 0 otherwise.
 float UpscaleRatio();
 /// An eye's full size, the game's own (as its screen percentage made it at start); set by
-/// vr_tracker.cpp once it has read that percentage.
+/// vr_tracker.cpp once it has read that percentage. OutputSize: 0x0 until then.
 void SetOutputSize(u32 width, u32 height);
+std::pair<u32, u32> OutputSize();
 
 /// Contrast adaptive sharpening of the DLAA picture, 0 (none) to 1 (the VR menu).
 float Sharpening();
@@ -92,6 +94,7 @@ public:
         float jitter_y;
         bool reset; ///< no usable history (first frame, a cut)
         const float* view; ///< the eye's View buffer (0xE00 bytes), for a capture
+        u32 origin;        ///< where the eye starts in the two-eye images (ViewRectMin.x)
     };
 
     /// Replaces eye `eye`'s half of `scene` (R16G16B16A16 float, both eyes side by side) before

@@ -888,6 +888,30 @@ HmdFrames Presenter::PrepareHmdFrame(std::span<const AmdGpu::Image, 2> eye_textu
     eye_width = upscaled ? upscaled->width
                          : (packed_stereo ? left_info.size.width / 2 : left_info.size.width);
     eye_height = upscaled ? upscaled->height : left_info.size.height;
+    // While the game draws smaller without full-size pictures for the frame (DLSS starting, a
+    // change of mode), its picture is scaled up to the full size: the headset's swapchain keeps
+    // one size throughout.
+    if (const auto [full_width, full_height] = FarpointDlss::OutputSize();
+        packed_stereo && !upscaled && full_width != 0 && eye_width < full_width) {
+        eye_width = full_width;
+        eye_height = full_height;
+    }
+    if (FarpointDlss::UpscaleRatio() > 0.0f) {
+        static u32 pairs = 0;
+        static u32 scaled = 0;
+        static auto period = std::chrono::steady_clock::now();
+        ++(upscaled ? pairs : scaled);
+        if (const auto now = std::chrono::steady_clock::now();
+            now - period >= std::chrono::seconds{10}) {
+            period = now;
+            LOG_INFO(Render_Vulkan,
+                     "Farpoint DLSS upscaling: in the last 10 s {} headset frames from DLSS, {} "
+                     "from the game's smaller picture scaled up; {}x{} an eye",
+                     pairs, scaled, eye_width, eye_height);
+            pairs = 0;
+            scaled = 0;
+        }
+    }
 
     // With a VR host attached the frame goes into one of its buffers instead of the window. A
     // headset of the machine's own gets a frame of its own next to the window's: the eyes'

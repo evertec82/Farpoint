@@ -418,9 +418,18 @@ static void OnBuffer(VAddr address, u64 size) {
         std::abs(Float(bytes, 0x784) - height) > 1.0f) {
         return;
     }
+    // The right eye starts at the left eye's width, or a pixel before it: UE4 scales each eye's
+    // rectangle with its start rounded down and its end rounded up, so at most screen
+    // percentages the two overlap by a column.
     const float left = Float(bytes, 0x760);
-    const int eye = left == 0.0f ? 0 : std::abs(left - width) < 0.5f ? 1 : -1;
+    const int eye = left == 0.0f ? 0 : (left > 0.0f && std::abs(left - width) <= 1.5f) ? 1 : -1;
     if (eye < 0) {
+        static u32 rejected = 0;
+        if (rejected++ < 8) {
+            LOG_INFO(Render_Vulkan,
+                     "DLSS probe: a View buffer of {}x{} at x {} (buffer {}x{}) is neither eye",
+                     width, height, left, Float(bytes, 0x780), Float(bytes, 0x784));
+        }
         return;
     }
     Eye& e = g_eyes[eye];
@@ -1313,10 +1322,11 @@ void Rasterizer::ApplyFarpointDlss(int eye) {
     const float* v = view.current.data();
     const u32 eye_width = static_cast<u32>(v[0x770 / 4]);
     const u32 eye_height = static_cast<u32>(v[0x774 / 4]);
+    const u32 eye_origin = static_cast<u32>(v[0x760 / 4]); // ViewRectMin.x
     if (!farpoint_depth_valid) {
         return miss("no depth target was written this frame");
     }
-    if (farpoint_depth_desc.info.size.width < eye_width * 2 ||
+    if (farpoint_depth_desc.info.size.width < eye_width * 2 - 1 ||
         farpoint_depth_desc.info.size.height < eye_height) {
         return miss("the largest depth target written this frame is not the two-eye scene "
                     "depth");
@@ -1327,7 +1337,7 @@ void Rasterizer::ApplyFarpointDlss(int eye) {
         return miss("the scene depth is not in the texture cache");
     }
     auto& depth = texture_cache.GetImage(depth_id);
-    if (!depth.info.props.is_depth || depth.info.size.width < eye_width * 2 ||
+    if (!depth.info.props.is_depth || depth.info.size.width < eye_width * 2 - 1 ||
         depth.info.size.height < eye_height) {
         return miss("the scene depth found is not a two-eye depth image");
     }
@@ -1344,6 +1354,7 @@ void Rasterizer::ApplyFarpointDlss(int eye) {
     camera.jitter_y = v[0x890 / 4 + 3];
     camera.reset = DlssProbe::HistoryBroken(eye);
     camera.view = v;
+    camera.origin = eye_origin;
     if (farpoint_dlss->Apply(eye, eye_width, eye_height, scene, depth, depth_view, camera)) {
         ++done;
         summary();

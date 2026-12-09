@@ -9,6 +9,7 @@
 #include "video_core/texture_cache/blit_helper.h"
 #include "video_core/texture_cache/image.h"
 
+#include <vector>
 #include <vulkan/vulkan_format_traits.hpp>
 
 namespace Vulkan {
@@ -326,27 +327,43 @@ void Runtime::CopyImage(VideoCore::Image* src, VideoCore::Image* dst) {
 
 void Runtime::CopyImageWithBuffer(VideoCore::Image* src, VideoCore::Image* dst,
                                   const VideoCore::Buffer* buffer, u64 offset) {
+    // Every level both images have, one after another in the buffer. (An image the guest made
+    // with levels can turn up at the address of one of the other kind, depth or colour, when it
+    // reallocates its targets, for example at a change of resolution.)
     const u32 num_mips = std::min(src->info.resources.levels, dst->info.resources.levels);
     const u32 num_layers = std::min(src->info.resources.layers, dst->info.resources.layers);
-    ASSERT(num_mips == 1);
 
     SetBackingSamples(dst, dst->info.num_samples, false);
     SetBackingSamples(src, src->info.num_samples);
 
-    vk::BufferImageCopy buffer_copy = {
-        .bufferOffset = offset,
-        .bufferRowLength = 0,
-        .bufferImageHeight = 0,
-        .imageSubresource{
-            .aspectMask = src->TransferAspect(),
-            .mipLevel = 0u,
-            .baseArrayLayer = 0,
-            .layerCount = num_layers,
-        },
-        .imageOffset = {0, 0, 0},
-        .imageExtent = {src->info.size.width, src->info.size.height, src->info.size.depth},
-    };
-    const auto copy_size = BufferImageCopySize(buffer_copy, src->info.pixel_format);
+    std::vector<vk::BufferImageCopy> copies;
+    u64 copy_size = 0;
+    for (u32 mip = 0; mip < num_mips; ++mip) {
+        const vk::BufferImageCopy buffer_copy = {
+            .bufferOffset = offset + copy_size,
+            .bufferRowLength = 0,
+            .bufferImageHeight = 0,
+            .imageSubresource{
+                .aspectMask = src->TransferAspect(),
+                .mipLevel = mip,
+                .baseArrayLayer = 0,
+                .layerCount = num_layers,
+            },
+            .imageOffset = {0, 0, 0},
+            .imageExtent =
+                {std::max(std::min(src->info.size.width, dst->info.size.width) >> mip, 1u),
+                 std::max(std::min(src->info.size.height, dst->info.size.height) >> mip, 1u),
+                 std::max(std::min(src->info.size.depth, dst->info.size.depth) >> mip, 1u)},
+        };
+        const u64 size =
+            (u64{BufferImageCopySize(buffer_copy, src->info.pixel_format)} + 15) & ~u64{15};
+        // (The intermediate buffer CopyColorAndDepth asks for holds 128 MiB.)
+        if (mip > 0 && copy_size + size > (u64{128} << 20)) {
+            break;
+        }
+        copies.push_back(buffer_copy);
+        copy_size += size;
+    }
 
     scheduler.EndRendering();
 
@@ -362,7 +379,7 @@ void Runtime::CopyImageWithBuffer(VideoCore::Image* src, VideoCore::Image* dst,
 
     auto cmdbuf = scheduler.CommandBuffer();
     cmdbuf.copyImageToBuffer(src->GetImage(), vk::ImageLayout::eTransferSrcOptimal,
-                             buffer->Handle(), buffer_copy);
+                             buffer->Handle(), copies);
 
     const vk::MemoryBarrier2 post_copy_barrier = {
         .srcStageMask = vk::PipelineStageFlagBits2::eCopy,
@@ -376,9 +393,11 @@ void Runtime::CopyImageWithBuffer(VideoCore::Image* src, VideoCore::Image* dst,
         .pMemoryBarriers = &post_copy_barrier,
     });
 
-    buffer_copy.imageSubresource.aspectMask = dst->TransferAspect();
+    for (vk::BufferImageCopy& copy : copies) {
+        copy.imageSubresource.aspectMask = dst->TransferAspect();
+    }
     cmdbuf.copyBufferToImage(buffer->Handle(), dst->GetImage(),
-                             vk::ImageLayout::eTransferDstOptimal, buffer_copy);
+                             vk::ImageLayout::eTransferDstOptimal, copies);
 
     dst->flags |= (src->flags & VideoCore::ImageFlagBits::GpuModified);
     dst->flags &= ~VideoCore::ImageFlagBits::Dirty;

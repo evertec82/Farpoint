@@ -1634,11 +1634,15 @@ static void Apply(u64 base) {
         samples.on = on;
         float bias = 0.0f;
         if (on) {
-            // An even width for both eyes together (the right eye then starts exactly at its
-            // middle), a quarter pixel short of it so the game's rounding up lands on it.
+            // UE4 scales each eye's rectangle (0-960 and 960-1920 of the panel's width) with
+            // its start rounded down and its end rounded up. With 960 x scale a quarter pixel
+            // above (eye width - 1), both eyes come out exactly `eye_width` wide, the right one
+            // starting a column before the left one ends, and both eyes together 2 x eye width
+            // - 1 wide. (At a value just below a whole number the right eye would be a column
+            // wider than the left: build 75.)
             const u32 eye_width = std::max<u32>(
                 64, static_cast<u32>(std::lround(static_cast<double>(full_width) * ratio)));
-            percent.f = static_cast<float>((2.0 * eye_width - 0.25) * 100.0 / PanelWidth);
+            percent.f = static_cast<float>((eye_width - 0.75) * 100.0 / (PanelWidth / 2.0));
             samples.i =
                 std::clamp<s32>(static_cast<s32>(std::lround(8.0 / (ratio * ratio))), 8, 255);
             bias = std::log2(static_cast<float>(eye_width) / static_cast<float>(full_width));

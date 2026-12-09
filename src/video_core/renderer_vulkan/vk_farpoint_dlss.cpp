@@ -168,6 +168,11 @@ void SetOutputSize(u32 width, u32 height) {
     g_output_height.store(height, std::memory_order_relaxed);
 }
 
+std::pair<u32, u32> OutputSize() {
+    return {g_output_width.load(std::memory_order_relaxed),
+            g_output_height.load(std::memory_order_relaxed)};
+}
+
 float Sharpening() {
     return g_sharpening.load(std::memory_order_relaxed);
 }
@@ -1207,8 +1212,8 @@ bool Pass::Apply(int eye, u32 eye_width, u32 eye_height, VideoCore::Image& scene
         return false;
     }
     if (scene.info.pixel_format != vk::Format::eR16G16B16A16Sfloat ||
-        scene.info.size.width < eye_width * 2 || scene.info.size.height < eye_height ||
-        depth.info.size.width < eye_width * 2 || depth.info.size.height < eye_height ||
+        scene.info.size.width < camera.origin + eye_width || scene.info.size.height < eye_height ||
+        depth.info.size.width < camera.origin + eye_width || depth.info.size.height < eye_height ||
         eye_width == 0 || eye_height == 0) {
         static u32 refusals = 0;
         if (refusals++ < 8) {
@@ -1315,7 +1320,7 @@ bool Pass::Apply(int eye, u32 eye_width, u32 eye_height, VideoCore::Image& scene
     SharedImage& motion = e.images[Motion];
     SharedImage& depth_copy = e.images[Depth];
     SharedImage& output = e.images[Output];
-    const s32 origin = static_cast<s32>(eye_width) * eye;
+    const s32 origin = static_cast<s32>(camera.origin);
     const vk::ImageSubresourceLayers color_layer{
         .aspectMask = vk::ImageAspectFlagBits::eColor,
         .layerCount = 1,
