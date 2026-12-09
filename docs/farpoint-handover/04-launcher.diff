@@ -1,0 +1,168 @@
+--- a/pc-vr/launch-farpoint.ps1
++++ b/pc-vr/launch-farpoint.ps1
+@@ -2,8 +2,9 @@
+     [string]$GamePath,
+     [ValidateSet('Aim','Gamepad')][string]$Controller = 'Aim',
+     [ValidateSet(0,30,60)][int]$MirrorFps = 30,
+-    [ValidateSet(960,1536,1920,2160,2400,2688,3072,3456,3840)][int]$EyeWidth = 1536,
++    [ValidateSet(960,1440,1536,1728,1920,2112,2160,2400,2496,2688,3072,3456,3840)][int]$EyeWidth = 1536,
+     [ValidateRange(60,120)][int]$FovPercent = 110,
++    [ValidateSet(0,1)][int]$MatchHeadsetFov = 1,
+     [switch]$NoGui,
+     [switch]$ValidateOnly
+ )
+@@ -18,8 +19,9 @@
+         if ($saved.GamePath) { $GamePath = $saved.GamePath }
+         if (-not $PSBoundParameters.ContainsKey('Controller') -and $saved.Controller -in @('Aim','Gamepad')) { $Controller = $saved.Controller }
+         if (-not $PSBoundParameters.ContainsKey('MirrorFps') -and $saved.MirrorFps -in @(0,30,60)) { $MirrorFps = [int]$saved.MirrorFps }
+-        if (-not $PSBoundParameters.ContainsKey('EyeWidth') -and $saved.EyeWidth -in @(960,1536,1920,2160,2400,2688,3072,3456,3840)) { $EyeWidth = [int]$saved.EyeWidth }
++        if (-not $PSBoundParameters.ContainsKey('EyeWidth') -and $saved.EyeWidth -in @(960,1440,1536,1728,1920,2112,2160,2400,2496,2688,3072,3456,3840)) { $EyeWidth = [int]$saved.EyeWidth }
+         if (-not $PSBoundParameters.ContainsKey('FovPercent') -and $saved.FovPercent -ge 60 -and $saved.FovPercent -le 120) { $FovPercent = [int]$saved.FovPercent }
++        if (-not $PSBoundParameters.ContainsKey('MatchHeadsetFov') -and $null -ne $saved.MatchHeadsetFov) { $MatchHeadsetFov = [int][bool]$saved.MatchHeadsetFov }
+     }
+ }
+ if (-not $NoGui -and -not $ValidateOnly) {
+@@ -28,7 +30,7 @@
+     [System.Windows.Forms.Application]::EnableVisualStyles()
+     $form = New-Object System.Windows.Forms.Form
+     $form.Text = 'Farpoint PC VR - v0.9.6 prerelease'
+-    $form.ClientSize = New-Object System.Drawing.Size(620,465)
++    $form.ClientSize = New-Object System.Drawing.Size(620,520)
+     $form.StartPosition = 'CenterScreen'
+     $form.FormBorderStyle = 'FixedDialog'
+     $form.MaximizeBox = $false
+@@ -64,40 +66,51 @@
+     $resolutionLabel.Text = 'Headset resolution per eye'; $resolutionLabel.SetBounds(18,187,560,20); $form.Controls.Add($resolutionLabel)
+     $resolution = New-Object System.Windows.Forms.ComboBox
+     $resolution.DropDownStyle = 'DropDownList'; $resolution.SetBounds(18,211,582,25)
+-    [void]$resolution.Items.Add('3840 x 4320 per eye - 16x pixels (highest)')
+-    [void]$resolution.Items.Add('3456 x 3888 per eye - 12.96x pixels')
+-    [void]$resolution.Items.Add('3072 x 3456 per eye - 10.24x pixels')
+-    [void]$resolution.Items.Add('2688 x 3024 per eye - 7.84x pixels')
+-    [void]$resolution.Items.Add('2400 x 2700 per eye - 6.25x pixels')
+-    [void]$resolution.Items.Add('2160 x 2430 per eye - 5.06x pixels')
+-    [void]$resolution.Items.Add('1920 x 2160 per eye - 4x pixels')
+-    [void]$resolution.Items.Add('1536 x 1728 per eye - 2.56x pixels')
++    [void]$resolution.Items.Add('3840 x 4320 per eye (highest)')
++    [void]$resolution.Items.Add('3456 x 3888 per eye')
++    [void]$resolution.Items.Add('3072 x 3456 per eye - Virtual Desktop Godlike (3072 x 3264)')
++    [void]$resolution.Items.Add('2688 x 3024 per eye - Virtual Desktop Ultra (2688 x 2880)')
++    [void]$resolution.Items.Add('2496 x 2808 per eye - Virtual Desktop High (2496 x 2688)')
++    [void]$resolution.Items.Add('2400 x 2700 per eye')
++    [void]$resolution.Items.Add('2160 x 2430 per eye')
++    [void]$resolution.Items.Add('2112 x 2376 per eye - Virtual Desktop Medium (2112 x 2304)')
++    [void]$resolution.Items.Add('1920 x 2160 per eye')
++    [void]$resolution.Items.Add('1728 x 1944 per eye - Virtual Desktop Low (1728 x 1824)')
++    [void]$resolution.Items.Add('1536 x 1728 per eye')
++    [void]$resolution.Items.Add('1440 x 1620 per eye')
+     [void]$resolution.Items.Add('Original PSVR - 960 x 1080 per eye')
+-    $resolution.SelectedIndex = [array]::IndexOf(@(3840,3456,3072,2688,2400,2160,1920,1536,960), $EyeWidth)
++    $resolution.SelectedIndex = [array]::IndexOf(@(3840,3456,3072,2688,2496,2400,2160,2112,1920,1728,1536,1440,960), $EyeWidth)
+     $form.Controls.Add($resolution)
+     $fovLabel = New-Object System.Windows.Forms.Label
+-    $fovLabel.Text = "Rendered FOV: $FovPercent%"; $fovLabel.SetBounds(18,251,580,20); $form.Controls.Add($fovLabel)
++    $matchFov = New-Object System.Windows.Forms.CheckBox
++    $matchFov.Text = 'Match the headset''s field of view (recommended). Off: use a PlayStation VR''s field of view.'
++    $matchFov.Checked = [bool]$MatchHeadsetFov; $matchFov.SetBounds(18,247,582,22); $form.Controls.Add($matchFov)
++    $fovText = { "Rendered FOV: $($fovSlider.Value)% of " + $(if ($matchFov.Checked) { 'what the headset shows' } else { 'a PlayStation VR''s view' }) }
++    $fovLabel.SetBounds(18,279,580,20); $form.Controls.Add($fovLabel)
+     $fovSlider = New-Object System.Windows.Forms.TrackBar
+     $fovSlider.Minimum = 60; $fovSlider.Maximum = 120
+     $fovSlider.TickFrequency = 10; $fovSlider.SmallChange = 1; $fovSlider.LargeChange = 10
+-    $fovSlider.Value = $FovPercent; $fovSlider.SetBounds(18,274,582,45)
+-    $fovSlider.Add_ValueChanged({ $fovLabel.Text = "Rendered FOV: $($fovSlider.Value)%" })
++    $fovSlider.Value = $FovPercent; $fovSlider.SetBounds(18,302,582,45)
++    $fovLabel.Text = & $fovText
++    $fovSlider.Add_ValueChanged({ $fovLabel.Text = & $fovText })
++    $matchFov.Add_CheckedChanged({ $fovLabel.Text = & $fovText })
+     $form.Controls.Add($fovSlider)
+     $fovHelp = New-Object System.Windows.Forms.Label
+-    $fovHelp.Text = '60% (narrower)                 100% (original)                 120% (wider)'
+-    $fovHelp.SetBounds(18,321,580,20); $form.Controls.Add($fovHelp)
++    $fovHelp.Text = '60% (narrower)        100% (exact fit, edges show on head turns)        110% (recommended)        120%'
++    $fovHelp.SetBounds(18,349,580,20); $form.Controls.Add($fovHelp)
+     $info = New-Object System.Windows.Forms.Label
+-    $info.Text = 'Connect the headset through your active OpenXR runtime before starting. Higher resolution uses the game''s stereo scaling. Choose Original for better performance. The mirror setting does not cap headset frames.'
+-    $info.SetBounds(18,357,580,45); $form.Controls.Add($info)
++    $info.Text = 'Connect the headset through your active OpenXR runtime before starting. Higher resolution uses the game''s stereo scaling; the game keeps a PSVR''s picture shape, so heights are 3-7% taller than Virtual Desktop''s. Lower resolutions perform better. The mirror setting does not cap headset frames.'
++    $info.SetBounds(18,385,580,60); $form.Controls.Add($info)
+     $play = New-Object System.Windows.Forms.Button
+-    $play.Text = 'Start Farpoint'; $play.SetBounds(455,415,145,32)
++    $play.Text = 'Start Farpoint'; $play.SetBounds(455,470,145,32)
+     $play.DialogResult = 'OK'; $form.AcceptButton = $play; $form.Controls.Add($play)
+     if ($form.ShowDialog() -ne 'OK') { $form.Dispose(); return }
+     $GamePath = $pathBox.Text
+     $Controller = if ($controls.SelectedIndex -eq 0) { 'Aim' } else { 'Gamepad' }
+     $MirrorFps = @(60,30,0)[$mirror.SelectedIndex]
+-    $EyeWidth = @(3840,3456,3072,2688,2400,2160,1920,1536,960)[$resolution.SelectedIndex]
++    $EyeWidth = @(3840,3456,3072,2688,2496,2400,2160,2112,1920,1728,1536,1440,960)[$resolution.SelectedIndex]
+     $FovPercent = $fovSlider.Value
++    $MatchHeadsetFov = [int]$matchFov.Checked
+     $form.Dispose()
+ }
+ if (-not (Test-Path -LiteralPath $exe)) { throw "Missing emulator: $exe" }
+@@ -115,7 +128,7 @@
+ if (-not (Test-Path -LiteralPath $resolutionProfile)) { throw "Missing local resolution profile: $resolutionProfile" }
+ $overridePath = Join-Path (Split-Path $GamePath -Parent) 'refuge/content/paks/pakchunk99-PCVR_P.pak'
+ if ($ValidateOnly) {
+-    [pscustomobject]@{ GamePath=$GamePath; Controller=$Controller; MirrorFps=$MirrorFps; EyeWidth=$EyeWidth; FovPercent=$FovPercent; Executable=$exe }
++    [pscustomobject]@{ GamePath=$GamePath; Controller=$Controller; MirrorFps=$MirrorFps; EyeWidth=$EyeWidth; FovPercent=$FovPercent; MatchHeadsetFov=$MatchHeadsetFov; Executable=$exe }
+     return
+ }
+ if (Get-Process shadps4 -ErrorAction SilentlyContinue) { throw 'Close the running emulator before starting Farpoint.' }
+@@ -126,7 +139,7 @@
+ $config.General | Add-Member -NotePropertyName redzone_patches -NotePropertyValue $true -Force
+ # Supersampled stereo targets exceed the original console direct-memory budget.
+ # Keep a larger existing allowance if the user has configured one.
+-$requiredExtraMemoryMb = if ($EyeWidth -ge 3456) { 8192 } elseif ($EyeWidth -ge 3072) { 6144 } elseif ($EyeWidth -ge 2160) { 4096 } elseif ($EyeWidth -ge 1536) { 2048 } else { 0 }
++$requiredExtraMemoryMb = if ($EyeWidth -ge 3456) { 8192 } elseif ($EyeWidth -ge 3072) { 6144 } elseif ($EyeWidth -ge 2160) { 4096 } elseif ($EyeWidth -ge 1440) { 2048 } else { 0 }
+ $config.General.extra_dmem_in_mbytes = [Math]::Max([int]$config.General.extra_dmem_in_mbytes, $requiredExtraMemoryMb)
+ $config.Input.use_special_pad = $Controller -eq 'Aim'
+ $config.Input.special_pad_class = 9
+@@ -140,10 +153,13 @@
+     if ($config.General.PSObject.Properties[$name]) { $config.General.$name = $false }
+ }
+ $config | ConvertTo-Json -Depth 30 | Set-Content -LiteralPath $configPath -Encoding UTF8
+-@{ GamePath=$GamePath; Controller=$Controller; MirrorFps=$MirrorFps; EyeWidth=$EyeWidth; FovPercent=$FovPercent } | ConvertTo-Json | Set-Content -LiteralPath $settingsFile -Encoding UTF8
++@{ GamePath=$GamePath; Controller=$Controller; MirrorFps=$MirrorFps; EyeWidth=$EyeWidth; FovPercent=$FovPercent; MatchHeadsetFov=$MatchHeadsetFov } | ConvertTo-Json | Set-Content -LiteralPath $settingsFile -Encoding UTF8
+ $env:SHADPS4_OPENXR = '1'; $env:SHADPS4_VR = '1'
+-# Extra render margin during head movement; set 100 to restore the original FOV.
++# The percentage is of what the headset itself shows (as the OpenXR runtime reports it) or, with
++# the option off, of a PlayStation VR's field of view. Above 100 leaves a margin that hides the
++# picture's edges when the runtime re-aims a frame during head movement.
+ $env:SHADPS4_VR_FOV = [string]$FovPercent
++$env:SHADPS4_VR_FOV_OF = if ($MatchHeadsetFov) { 'headset' } else { '' }
+ $env:SHADPS4_XR_WAIT = '0'; $env:SHADPS4_XR_PAUSE = '0'
+ $env:SHADPS4_XR_GAMEPAD_LAYOUT = '1'
+ $env:SHADPS4_XR_SWAP_CIRCLE_R3 = '1'
+@@ -171,7 +187,7 @@
+ if (Test-Path -LiteralPath $priorLog) {
+     Copy-Item -LiteralPath $priorLog -Destination (Join-Path $logRoot "previous-$stamp.txt")
+ }
+-@{ Started=(Get-Date).ToString('o'); Executable=$exe; SHA256=(Get-FileHash -LiteralPath $exe -Algorithm SHA256).Hash; GameSHA256=$expectedHash; EyeWidth=$EyeWidth; FovPercent=$FovPercent; MirrorFps=$MirrorFps; Controller=$Controller } | ConvertTo-Json | Set-Content (Join-Path $logRoot "session-$stamp.json") -Encoding UTF8
++@{ Started=(Get-Date).ToString('o'); Executable=$exe; SHA256=(Get-FileHash -LiteralPath $exe -Algorithm SHA256).Hash; GameSHA256=$expectedHash; EyeWidth=$EyeWidth; FovPercent=$FovPercent; MatchHeadsetFov=$MatchHeadsetFov; MirrorFps=$MirrorFps; Controller=$Controller } | ConvertTo-Json | Set-Content (Join-Path $logRoot "session-$stamp.json") -Encoding UTF8
+ $stdoutPath = Join-Path $logRoot "console-$stamp.stdout.txt"
+ $stderrPath = Join-Path $logRoot "console-$stamp.stderr.txt"
+ $process = Start-Process -FilePath $exe -WorkingDirectory $PSScriptRoot -ArgumentList @('-g',('"' + $GamePath + '"')) -RedirectStandardOutput $stdoutPath -RedirectStandardError $stderrPath -PassThru
+--- a/pc-vr/initialize-farpoint.ps1
++++ b/pc-vr/initialize-farpoint.ps1
+@@ -22,7 +22,7 @@
+ if ((Get-FileHash -LiteralPath $GamePath).Hash -ne '92A21FF9E309CE5DD58B058C4B12329463697BB27FDA98B5DA353E0A73BD9C0F') { throw 'Only Farpoint CUSA04508 version 1.00 is supported.' }
+ & (Join-Path $PSScriptRoot 'initialize-metadata.ps1') -GamePath $GamePath -Package $package
+ $profiles=Join-Path $PSScriptRoot 'resolution-profiles'
+-$missing=@(960,1536,1920,2160,2400,2688,3072,3456,3840) | Where-Object { -not (Test-Path (Join-Path $profiles "eye-$_.pak")) }
++$missing=@(960,1440,1536,1728,1920,2112,2160,2400,2496,2688,3072,3456,3840) | Where-Object { -not (Test-Path (Join-Path $profiles "eye-$_.pak")) }
+ if ($missing) {
+     if (-not ('FarpointProfiles' -as [type])) { Add-Type -Path (Join-Path $PSScriptRoot 'FarpointProfiles.cs') }
+     [FarpointProfiles]::Generate((Join-Path (Split-Path $GamePath -Parent) 'refuge/content/paks/pakchunk0-ps4.pak'), $profiles)
+--- a/pc-vr/FarpointProfiles.cs
++++ b/pc-vr/FarpointProfiles.cs
+@@ -64,7 +64,7 @@
+   string original=Encoding.UTF8.GetString(ReadConfig(pak));
+   if(!original.Contains("r.SceneColorFormat=2")||!original.Contains("r.BloomQuality=1")||!original.Contains("ScreenPercentage=100.000000"))throw new InvalidDataException("Unsupported game configuration");
+   string baseline=original.Replace("r.SceneColorFormat=2","r.SceneColorFormat=4").Replace("r.BloomQuality=1","r.BloomQuality=0");
+-  int[] widths={960,1536,1920,2160,2400,2688,3072,3456,3840};int[] percentages={100,160,200,225,250,280,320,360,400};Directory.CreateDirectory(output);
++  int[] widths={960,1440,1536,1728,1920,2112,2160,2400,2496,2688,3072,3456,3840};int[] percentages={100,150,160,180,200,220,225,250,260,280,320,360,400};Directory.CreateDirectory(output);
+   for(int i=0;i<widths.Length;i++) {
+    string text=baseline;
+    if(i>0){text=text.Replace("ScreenPercentage=100.000000","ScreenPercentage="+percentages[i]+".000000");text=text.Replace("[SystemSettings]", "[SystemSettings]\n"+"r.ScreenPercentage="+percentages[i]+"\n"+"r.NeoScreenPercentage="+percentages[i]+"\n"+"r.AutoScreenPercentage=0\n");}

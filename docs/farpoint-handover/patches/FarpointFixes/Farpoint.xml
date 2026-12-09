@@ -1,0 +1,38 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  Farpoint (CUSA04508, version 01.00) - GPU pool sizing fix for the PC VR port's extra direct memory (Dec 2026).
+
+  The game keeps a memory budget of "largest free direct-memory range minus 1 MiB" (written at eboot 0x4FE1EE /
+  0x4FE5F3). The pool creator at eboot 0x4D4DE0 sizes each new pool as min(max(request, 256 MiB), budget), but rounds
+  the budget with a 32-bit instruction (and eax, 0xFFFFC000 at 0x4D4E53) that throws away everything above 4 GiB.
+  A PS4 never has 4 GiB free, so the game never noticed. With the port's extra memory it does:
+   - at startup the game asks for one pool "as big as the budget": the truncation happens to make it 1.17 GiB, which
+     leaves room for the 256 MiB graphics pools the port's high resolution needs later;
+   - later, when the free range crosses 4 GiB again, the budget wraps to a few MiB, new pools come out at 2 MiB, the
+     small-buffer allocator cannot get its 4 MiB block, hands out slots based at address 0, and a vertex upload writes
+     to 0x3FC000 (render-thread crash).
+  Simply removing the truncation (patch 1.0) made the startup pool take all 9 GiB, so the 256 MiB pools then failed
+  ("Failed to allocate direct memory ... Size = 268435456, MemoryType = Garlic").
+
+  Patch 1.1 rewrites the size calculation (eboot 0x4D4E41-0x4D4E5E, same length, same registers):
+      or     edx, -1              ; rdx = 0xFFFFFFFF (rdx is zeroed by the original code right after)
+      cmp    rbx, rdx
+      cmova  rbx, rdx             ; request capped below 4 GiB
+      and    bx, 0xC000           ; rounded down to 16 KiB (as the original and rbx, -0x4000)
+      cmp    rbx, r12
+      cmovae r12, rbx             ; at least 256 MiB (r12 = 0x10000000), as before
+      cmp    rax, r12
+      cmovbe r12, rax             ; at most the full 64-bit budget (no truncation)
+      nop
+  Result: pools are never larger than 4 GiB - 16 KiB and the budget is compared in 64 bits. The startup pool becomes
+  about 4 GiB instead of 1.17 GiB (or 9 GiB), leaving over 5 GiB for the 256 MiB graphics pools (the first session
+  peaked at 11 of them, 2.75 GiB).
+  Address = 0x400000 + eboot offset (shadPS4 patch convention).
+-->
+<Patch>
+  <Metadata Title="Farpoint" Name="GPU pool sizing for extra direct memory (crash fix) 1.1" Note="Caps pools below 4 GiB and compares the budget in 64 bits; fixes render-thread writes to 0x3FC000" Author="Braxus" PatchVer="1.1" AppVer="01.00" AppElf="eboot.bin" isEnabled="true">
+    <PatchList>
+      <Line Type="bytes" Address="0x008D4E41" Value="83CAFF4839D3480F47DA6681E300C04C39E34C0F43E34C39E04C0F46E090"/>
+    </PatchList>
+  </Metadata>
+</Patch>

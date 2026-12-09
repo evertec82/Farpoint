@@ -1,0 +1,35 @@
+diff --git a/src/video_core/texture_cache/image.cpp b/src/video_core/texture_cache/image.cpp
+index da28e88..0026467 100644
+--- a/src/video_core/texture_cache/image.cpp
++++ b/src/video_core/texture_cache/image.cpp
+@@ -225,6 +225,30 @@ void Image::GetBarriers(Barriers& barriers, vk::ImageLayout dst_layout, vk::Acce
+     auto& last_state = backing->state;
+     auto& subresource_states = backing->subresource_states;
+ 
++    if (subres_range) {
++        const u32 levels = info.resources.levels;
++        const u32 layers = info.resources.layers;
++        auto& range = *subres_range;
++        if (range.base.level >= levels || range.base.layer >= layers) {
++            LOG_WARNING(Render_Vulkan,
++                        "Transition range base {}:{} is outside image {:#x} ({} levels, {} "
++                        "layers); transitioning the whole image",
++                        range.base.level, range.base.layer, info.guest_address, levels, layers);
++            subres_range.reset();
++        } else if (range.base.level + range.extent.levels > levels ||
++                   range.base.layer + range.extent.layers > layers) {
++            LOG_WARNING(Render_Vulkan,
++                        "Transition range {}:{} +{}:{} exceeds image {:#x} ({} levels, {} layers); "
++                        "clamped",
++                        range.base.level, range.base.layer, range.extent.levels,
++                        range.extent.layers, info.guest_address, levels, layers);
++            range.extent.levels = static_cast<u16>(std::min<u32>(range.extent.levels,
++                                                                 levels - range.base.level));
++            range.extent.layers = static_cast<u16>(std::min<u32>(range.extent.layers,
++                                                                 layers - range.base.layer));
++        }
++    }
++
+     const bool needs_partial_transition =
+         subres_range &&
+         (subres_range->base != SubresourceBase{} || subres_range->extent != info.resources);
