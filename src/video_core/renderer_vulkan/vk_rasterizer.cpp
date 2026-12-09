@@ -1205,7 +1205,7 @@ void Rasterizer::Draw(bool is_indexed, u32 index_offset) {
     DlssProbe::OnDraw(regs, pipeline);
     farpoint_scene_id = {};
     farpoint_ldr_id = {};
-    farpoint_ldr_view = {};
+    farpoint_ldr_view = nullptr;
     DlssProbe::TraceDraw(regs, pipeline, memory);
     FrameCapture(regs, pipeline, regs.num_indices * regs.num_instances.NumInstances(),
                  is_indexed);
