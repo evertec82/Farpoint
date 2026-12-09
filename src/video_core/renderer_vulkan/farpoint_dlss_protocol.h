@@ -16,7 +16,8 @@ namespace FarpointDlssProtocol {
 
 constexpr uint32_t Magic = 0x4c445046; // "FPDL"
 /// 2: the depth and motion images are transfer sources too.
-constexpr uint32_t Version = 2;
+/// 3: upscaling: the output image has a size of its own, and the colour may be display-referred.
+constexpr uint32_t Version = 3;
 
 /// \\.\pipe\farpoint-dlss.<emulator process id>; the helper makes it, the emulator connects.
 constexpr const wchar_t* PipePrefix = L"\\\\.\\pipe\\farpoint-dlss.";
@@ -27,7 +28,8 @@ enum class Type : uint32_t {
     Job = 3,   ///< emulator -> helper, one an eye a frame
 };
 
-/// The images of one eye, in this order.
+/// The images of one eye, in this order. Colour, depth and motion are of the render size,
+/// the output of the output size.
 enum Image : uint32_t {
     Color = 0,  ///< R16G16B16A16 float, sampled | storage | transfer src | transfer dst
     Depth = 1,  ///< R32 float, sampled | storage | transfer src
@@ -41,15 +43,19 @@ struct Hello {
     uint32_t magic;
     uint32_t version;
     Type type;
-    uint32_t width;  ///< an eye
+    uint32_t width; ///< an eye, as rendered
     uint32_t height;
+    uint32_t output_width; ///< an eye, as DLSS makes it (the same as rendered for DLAA)
+    uint32_t output_height;
+    uint32_t hdr; ///< 1: the colour is linear HDR; 0: tone mapped, as shown
     uint8_t adapter_luid[8];
     /// Windows handles, already in the helper's process: eye * ImagesPerEye + Image.
     uint64_t images[2 * ImagesPerEye];
     uint64_t image_sizes[2 * ImagesPerEye]; ///< bytes of each image's memory
     uint64_t to_helper;
     uint64_t from_helper;
-    uint32_t quality; ///< NVIDIA's perf-quality value: 5 = DLAA
+    uint32_t quality; ///< NVIDIA's perf-quality value: 5 DLAA, 2 Quality, 1 Balanced,
+                      ///< 0 Performance, 3 Ultra Performance
     uint32_t preset;  ///< 0 = NVIDIA's choice
 };
 

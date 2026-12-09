@@ -18,7 +18,7 @@ class Sampler : public Common::LRUNode<> {
 public:
     explicit Sampler(const Vulkan::Instance& instance, const AmdGpu::Sampler& sampler,
                      const AmdGpu::BorderColorBuffer border_color_base, bool is_depth,
-                     int full_size_only = 0);
+                     int full_size_only = 0, float extra_lod_bias = 0.0f);
     ~Sampler();
 
     Sampler(const Sampler&) = delete;

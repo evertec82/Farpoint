@@ -99,6 +99,10 @@ public:
     }
 
     std::thread::id GetGpuCommandProcessorThread();
+
+    /// Farpoint, DLSS upscaling: the full-size pictures of both eyes made for the frame whose
+    /// final picture (the one handed to the headset) is at `frame_address`, if there are any.
+    std::optional<FarpointDlss::Pass::Presented> FarpointUpscaled(VAddr frame_address) const;
 #ifdef __linux__
     u32 GetGpuCommandProcessorThreadId();
 #endif
@@ -126,6 +130,8 @@ private:
     void DumpSkyCapture();
     /// Farpoint: DLAA (or the motion view) on eye `eye`'s scene colour, before its tone mapper.
     void ApplyFarpointDlss(int eye);
+    /// Farpoint: DLSS upscaling of eye `eye`'s tone-mapped picture, at its FXAA draw.
+    void ApplyFarpointUpscale(int eye, VAddr frame_address);
 
     void BindVertexBuffers(const GraphicsPipeline* pipeline);
     void BindIndexBuffer(u32 index_offset = 0, bool is_indirect = false);
@@ -184,6 +190,7 @@ private:
 
     std::unique_ptr<FarpointDlss::Pass> farpoint_dlss;
     VideoCore::ImageId farpoint_scene_id{}; ///< the scene colour the tone mapper reads
+    VideoCore::ImageId farpoint_ldr_id{};   ///< the tone-mapped picture FXAA reads
     /// The frame's scene depth, as asked for by the largest depth target written this frame
     /// (the tone mapper has no depth target set: it is looked up again from this).
     VideoCore::TextureCache::ImageDesc farpoint_depth_desc{};

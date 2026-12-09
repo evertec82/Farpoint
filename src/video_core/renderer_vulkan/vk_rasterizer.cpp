@@ -556,9 +556,12 @@ static void EndEyeFrame(int eye) {
 /// Every draw: FXAA, the tone mapper before it (which eye), and the depth targets written.
 static bool g_tonemap_draw = false;
 
+static bool g_fxaa_draw = false;
+
 static void OnDraw(const AmdGpu::Regs& regs, const GraphicsPipeline* pipeline) {
     g_in_fxaa = false;
     g_tonemap_draw = false;
+    g_fxaa_draw = false;
     if (!Enabled()) {
         return;
     }
@@ -583,6 +586,7 @@ static void OnDraw(const AmdGpu::Regs& regs, const GraphicsPipeline* pipeline) {
         return;
     }
     g_in_fxaa = true;
+    g_fxaa_draw = true;
     const int eye = g_tonemap_eye == 1 ? 1 : 0;
     const auto& target = regs.color_buffers[0];
     g_fxaa_target = target.Address();
@@ -599,6 +603,11 @@ static void OnDraw(const AmdGpu::Regs& regs, const GraphicsPipeline* pipeline) {
 /// After the draw's resources are bound (and with them the textures FXAA reads).
 static void OnResourcesBound() {
     g_in_fxaa = false;
+}
+
+/// The eye whose FXAA draw this is (the one after that eye's tone mapper), or -1.
+static int FxaaEye() {
+    return g_fxaa_draw && g_tonemap_eye >= 0 ? g_tonemap_eye : -1;
 }
 
 /// The eye whose tone mapper this draw is, or -1. (Its View buffer has been bound by now.)
@@ -1186,6 +1195,7 @@ void Rasterizer::Draw(bool is_indexed, u32 index_offset) {
     EyeCensus(regs, pipeline, regs.num_indices * regs.num_instances.NumInstances());
     DlssProbe::OnDraw(regs, pipeline);
     farpoint_scene_id = {};
+    farpoint_ldr_id = {};
     DlssProbe::TraceDraw(regs, pipeline, memory);
     FrameCapture(regs, pipeline, regs.num_indices * regs.num_instances.NumInstances(),
                  is_indexed);
@@ -1220,6 +1230,9 @@ void Rasterizer::Draw(bool is_indexed, u32 index_offset) {
             farpoint_depth_valid = false;
             farpoint_depth_area = 0;
         }
+    }
+    if (const int eye = DlssProbe::FxaaEye(); eye >= 0) {
+        ApplyFarpointUpscale(eye, regs.color_buffers[0].Address());
     }
     const auto state = BeginRendering(pipeline);
 
@@ -1337,6 +1350,35 @@ void Rasterizer::ApplyFarpointDlss(int eye) {
     } else {
         miss("the pass did not run (see the lines above)");
     }
+}
+
+void Rasterizer::ApplyFarpointUpscale(int eye, VAddr frame_address) {
+    if (FarpointDlss::UpscaleRatio() <= 0.0f || !farpoint_ldr_id) {
+        return;
+    }
+    static u32 done = 0;
+    static u32 left_alone = 0;
+    static auto period = std::chrono::steady_clock::now();
+    auto& picture = texture_cache.GetImage(farpoint_ldr_id);
+    if (farpoint_dlss->FinishUpscale(eye, picture, frame_address)) {
+        ++done;
+    } else {
+        ++left_alone;
+    }
+    if (const auto now = std::chrono::steady_clock::now();
+        now - period >= std::chrono::seconds{10}) {
+        period = now;
+        LOG_INFO(Render_Vulkan,
+                 "Farpoint DLSS upscaling: in the last 10 s {} eye pictures made, {} not", done,
+                 left_alone);
+        done = 0;
+        left_alone = 0;
+    }
+}
+
+std::optional<FarpointDlss::Pass::Presented> Rasterizer::FarpointUpscaled(
+    VAddr frame_address) const {
+    return farpoint_dlss ? farpoint_dlss->FindPresented(frame_address) : std::nullopt;
 }
 
 void Rasterizer::DrawIndirect(bool is_indexed, VAddr arg_address, u32 offset, u32 stride,
@@ -2161,6 +2203,11 @@ void Rasterizer::BindTextures(const Shader::Info& stage, Shader::Backend::Bindin
                 image.info.size.width >= 1024 && image.info.resources.levels == 1 &&
                 image.info.resources.layers == 1) {
                 farpoint_scene_id = image_id;
+            }
+            // Farpoint: the tone-mapped picture FXAA reads (both eyes side by side).
+            if (DlssProbe::FxaaEye() >= 0 && !is_storage && !farpoint_ldr_id &&
+                image.info.resources.levels == 1 && image.info.resources.layers == 1) {
+                farpoint_ldr_id = image_id;
             }
             const auto binding = image.binding;
 

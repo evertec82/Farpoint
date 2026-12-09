@@ -14,11 +14,12 @@
 
 namespace Core::Vr::MenuPanel {
 
-/// The VR settings panel the headset shows (smooth turning speed, anti-aliasing, sharpening),
+/// The VR settings panel the headset shows (smooth turning speed, anti-aliasing, DLSS mode,
+/// sharpening),
 /// drawn on the CPU: a picture of Width by Height, four bytes a pixel (red, green, blue,
 /// alpha), with the colour already multiplied by the alpha and encoded for an sRGB image.
 constexpr int Width = 800;
-constexpr int Height = 420;
+constexpr int Height = 524;
 
 /// The lowest, highest and standard turning speed, and the step, in percent of the title's own.
 constexpr int MinPercent = 20;
@@ -30,7 +31,11 @@ constexpr int GamePercent = 100;
 constexpr int MaxSharpenPercent = 100;
 constexpr int SharpenStepPercent = 5;
 
-enum class Row { TurnSpeed, AntiAliasing, Sharpening, Count };
+enum class Row { TurnSpeed, AntiAliasing, DlssMode, Sharpening, Count };
+
+/// DLSS with DLAA chosen, as FarpointDlss::Quality has it: DLAA (no upscaling), then the
+/// upscaling modes.
+constexpr int DlssModes = 5;
 
 /// Anti-aliasing as FarpointDlss::Mode has it: the game's FXAA, DLAA, the motion view.
 enum class AntiAliasing { GameFxaa = 0, Dlaa = 1, MotionView = 2 };
@@ -38,6 +43,7 @@ enum class AntiAliasing { GameFxaa = 0, Dlaa = 1, MotionView = 2 };
 struct State {
     int turn_percent{GamePercent};
     AntiAliasing anti_aliasing{AntiAliasing::GameFxaa};
+    int dlss_mode{};
     int sharpen_percent{};
     Row selected{Row::TurnSpeed};
 };
@@ -306,6 +312,31 @@ inline void Draw(std::vector<uint8_t>& pixels, const State& state, bool bgra) {
                 canvas.Text(
                     static_cast<int>(x + (PillWidth - Detail::Canvas::TextWidth(name, 3)) / 2.0f),
                     static_cast<int>(y0) + 9, name, 3, on ? White : Grey);
+                x += PillWidth + Gap;
+            }
+            break;
+        }
+        case Row::DlssMode: {
+            const bool with_dlaa = state.anti_aliasing != AntiAliasing::GameFxaa;
+            canvas.Text(44, top + 16, "DLSS MODE", 3, label);
+            if (!with_dlaa) {
+                value_text(top, "(DLAA ONLY)", label);
+            }
+            constexpr std::array<std::string_view, DlssModes> Names{"DLAA", "QUALITY", "BALANCED",
+                                                                    "PERFORMANCE", "ULTRA PERF"};
+            constexpr float PillWidth = 132.0f;
+            constexpr float Gap = 13.0f;
+            float x = 44.0f;
+            for (int choice = 0; choice < DlssModes; ++choice) {
+                const bool on = state.dlss_mode == choice;
+                const float y0 = static_cast<float>(top) + 50.0f;
+                const float y1 = y0 + 32.0f;
+                canvas.RoundRect(x, y0, x + PillWidth, y1, 16.0f,
+                                 on ? (with_dlaa ? Fill : FillDim) : Track);
+                const std::string_view name = Names[choice];
+                canvas.Text(
+                    static_cast<int>(x + (PillWidth - Detail::Canvas::TextWidth(name, 2)) / 2.0f),
+                    static_cast<int>(y0) + 9, name, 2, on ? White : Grey);
                 x += PillWidth + Gap;
             }
             break;

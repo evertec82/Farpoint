@@ -6,6 +6,7 @@
 #include <array>
 #include <atomic>
 #include <memory>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -32,6 +33,12 @@ struct SubmitInfo;
 // work (see farpoint_dlss_protocol.h). The helper calls NVIDIA through BetterVR's bridge,
 // BetterVR_DLSS.dll; nothing from NVIDIA is built into the emulator.
 //
+// Upscaling (Quality() above 0): the game is made to draw each eye smaller (r.ScreenPercentage,
+// set from vr_tracker.cpp), everything after the scene included, and DLSS makes each eye's
+// picture at the full size from the game's tone-mapped picture (taken at its FXAA draw, before
+// FXAA), with the depth and motion of the smaller scene (taken at the tone mapper, as for DLAA).
+// The headset is then given these full-size pictures in place of the game's (see Presented).
+//
 // Modes (Ctrl+Shift+G steps through them; SHADPS4_FARPOINT_DLAA sets the first):
 //   0 off, the game's own picture;
 //   1 DLAA;
@@ -49,6 +56,17 @@ bool JitterWanted();
 /// default, y turned round (2), was found the steadiest in the headset.
 int JitterFlip();
 void SetJitterFlip(int flip);
+
+/// With DLAA on (mode 1): 0 DLAA, 1 Quality, 2 Balanced, 3 Performance, 4 Ultra Performance
+/// (the VR menu).
+int Quality();
+void SetQuality(int quality);
+/// Render size / output size of an eye while upscaling is wanted (mode 1, a quality above 0,
+/// and upscaling not given up); 0 otherwise.
+float UpscaleRatio();
+/// An eye's full size, the game's own (as its screen percentage made it at start); set by
+/// vr_tracker.cpp once it has read that percentage.
+void SetOutputSize(u32 width, u32 height);
 
 /// Contrast adaptive sharpening of the DLAA picture, 0 (none) to 1 (the VR menu).
 float Sharpening();
@@ -78,9 +96,25 @@ public:
 
     /// Replaces eye `eye`'s half of `scene` (R16G16B16A16 float, both eyes side by side) before
     /// the tone mapper reads it. `depth` is the scene depth (both eyes). Outside rendering.
-    /// Whether the eye's picture was replaced.
+    /// Whether the eye's picture was replaced. While upscaling, only the eye's depth and motion
+    /// are made here (the scene is left as it is); FinishUpscale does the rest.
     bool Apply(int eye, u32 eye_width, u32 eye_height, VideoCore::Image& scene,
                VideoCore::Image& depth, vk::ImageView depth_view, const Camera& camera);
+
+    /// While upscaling, at the FXAA draw after eye `eye`'s tone mapper: DLSS on the eye's part of
+    /// `picture` (the tone-mapped picture of both eyes, side by side), into a full-size picture
+    /// kept for the frame whose final picture is at `frame_address` (FXAA's target). Outside
+    /// rendering. Whether it was done.
+    bool FinishUpscale(int eye, VideoCore::Image& picture, VAddr frame_address);
+
+    /// The full-size pictures made for the frame whose final picture is at `frame_address`,
+    /// when both eyes of that frame have one: for the headset in place of the game's picture.
+    struct Presented {
+        std::array<vk::ImageView, 2> views; ///< sampled, ShaderReadOnlyOptimal
+        u32 width;
+        u32 height;
+    };
+    std::optional<Presented> FindPresented(VAddr frame_address) const;
 
     /// Mode 0 this frame: said once, and the history is started anew when it comes back on.
     void Off();
@@ -102,6 +136,30 @@ private:
     struct EyeImages {
         std::array<SharedImage, Kinds> images;
         bool reset{true};
+        // Upscaling: made ready at the tone mapper, finished at the FXAA draw.
+        bool prepared{};
+        s32 origin{};
+        float jitter_x{};
+        float jitter_y{};
+        bool camera_reset{};
+    };
+    /// What the images and the helper are made for.
+    struct Setup {
+        u32 width{};
+        u32 height{};
+        u32 output_width{};
+        u32 output_height{};
+        u32 quality{5};
+        bool operator==(const Setup&) const = default;
+    };
+    /// A full-size picture of each eye for one frame (upscaling).
+    struct PresentSlot {
+        std::array<std::unique_ptr<VideoCore::UniqueImage>, 2> images;
+        std::array<vk::ImageView, 2> views;         ///< for the headset (alpha as 1)
+        std::array<vk::ImageView, 2> storage_views; ///< for writing
+        std::array<bool, 2> initialized{};
+        std::array<u64, 2> frame{}; ///< which frame each eye's picture is of
+        VAddr address{};
     };
     struct Helper;
     struct Capture;
@@ -111,7 +169,16 @@ private:
     bool StartCapture(u32 eye_width, u32 eye_height);
     void CaptureInputs(vk::CommandBuffer cmdbuf, const EyeImages& e, const Camera& camera);
     void CaptureOutput(vk::CommandBuffer cmdbuf, const SharedImage& output, vk::ImageLayout layout);
-    bool CreateImages(u32 width, u32 height);
+    bool CreateImages(const Setup& wanted);
+    void DestroyImages();
+    bool CreatePresentSlots(u32 width, u32 height);
+    void DestroyPresentSlots();
+    /// The images and the helper made anew for `wanted` (the GPU is waited for first).
+    bool Reconfigure(const Setup& wanted);
+    /// The eye's inputs to the helper and the job sent; false if the helper cannot be reached.
+    bool SendJob(vk::CommandBuffer cmdbuf, int eye, float jitter_x, float jitter_y, bool reset);
+    void Sharpen(vk::CommandBuffer cmdbuf, vk::ImageView source, vk::ImageView target, u32 width,
+                 u32 height, float sharpness);
     bool MakeShared(SharedImage& image, vk::Format format, vk::ImageUsageFlags usage, u32 width,
                     u32 height, const char* name);
     bool MakeSemaphores();
@@ -140,8 +207,7 @@ private:
     vk::UniquePipelineLayout sharpen_layout;
     vk::UniquePipeline sharpen_pipeline;
 
-    u32 width{};
-    u32 height{};
+    Setup setup{}; ///< what the images now are for (width 0: none)
     bool images_failed{};
     std::array<EyeImages, 2> eyes;
     int last_mode{};
@@ -156,6 +222,11 @@ private:
     std::unique_ptr<Capture> capture;
     u32 capture_requests_seen{};
     u32 captures_made{};
+    std::array<PresentSlot, 2> present_slots;
+    u32 present_width{};
+    u32 present_height{};
+    u64 present_frame{};
+    u32 next_slot{};
 };
 
 } // namespace FarpointDlss

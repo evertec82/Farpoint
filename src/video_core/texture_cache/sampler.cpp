@@ -10,7 +10,7 @@ namespace VideoCore {
 
 Sampler::Sampler(const Vulkan::Instance& instance, const AmdGpu::Sampler& sampler,
                  const AmdGpu::BorderColorBuffer border_color_base, const bool is_depth,
-                 const int full_size_only) {
+                 const int full_size_only, const float extra_lod_bias) {
     using namespace Vulkan;
     // full_size_only == 3 (a diagnostic, Ctrl+Shift+A): 16x anisotropic filtering on every
     // filtered sampler, whatever the title asked for.
@@ -59,8 +59,10 @@ Sampler::Sampler(const Vulkan::Instance& instance, const AmdGpu::Sampler& sample
         .addressModeV = LiverpoolToVK::ClampMode(sampler.clamp_y),
         .addressModeW = LiverpoolToVK::ClampMode(sampler.clamp_z),
         .mipLodBias =
-            full_size_only != 0 ? 0.0f
-                                : std::min(sampler.LodBias(), instance.MaxSamplerLodBias()),
+            full_size_only != 0
+                ? 0.0f
+                : std::clamp(sampler.LodBias() + (anisotropy_enable ? extra_lod_bias : 0.0f),
+                             -instance.MaxSamplerLodBias(), instance.MaxSamplerLodBias()),
         .anisotropyEnable = anisotropy_enable,
         .maxAnisotropy = max_anisotropy,
         // GCN compares per instruction; a plain read of a compare sampler is undefined in Vulkan.

@@ -56,6 +56,8 @@
 namespace Vulkan::FarpointDlss { // video_core/renderer_vulkan/vk_farpoint_dlss.cpp
 int Mode();
 void SetMode(int mode);
+int Quality();
+void SetQuality(int quality);
 float Sharpening();
 void SetSharpening(float amount);
 } // namespace Vulkan::FarpointDlss
@@ -413,6 +415,7 @@ struct OpenXrHost::Impl {
     // on the CPU.
     int turn_percent{MenuPanel::GamePercent};
     bool dlaa_saved{};
+    int dlss_mode{};
     int sharpen_percent{};
     MenuPanel::Row menu_row{MenuPanel::Row::TurnSpeed};
     int menu_seen_mode{-1};
@@ -1638,14 +1641,18 @@ struct OpenXrHost::Impl {
 
     // --- VR settings ------------------------------------------------------------------------
 
+    static constexpr std::array<std::string_view, MenuPanel::DlssModes> DlssModeNames{
+        "dlaa", "quality", "balanced", "performance", "ultra_performance"};
+
     static std::filesystem::path SettingsPath() {
         return Common::FS::GetUserPath(Common::FS::PathType::UserDir) / "vr_settings.json";
     }
 
-    /// vr_settings.json: {"turn_percent", "anti_aliasing": "dlaa" or "fxaa",
-    /// "sharpen_percent"}. Without it, the speed of vr_turn_speed.json (the turning menu's file
-    /// before the anti-aliasing and sharpening joined it). SHADPS4_FARPOINT_DLAA, when set,
-    /// chooses the anti-aliasing at start over the file.
+    /// vr_settings.json: {"turn_percent", "anti_aliasing": "dlaa" or "fxaa", "dlss_mode": "dlaa",
+    /// "quality", "balanced", "performance" or "ultra_performance", "sharpen_percent"}. Without it,
+    /// the speed of vr_turn_speed.json (the turning menu's file before the anti-aliasing and
+    /// sharpening joined it). SHADPS4_FARPOINT_DLAA, when set, chooses the anti-aliasing at start
+    /// over the file.
     void LoadSettings() {
         settings_loaded = true;
         const auto read = [](const std::filesystem::path& path) {
@@ -1677,6 +1684,12 @@ struct OpenXrHost::Impl {
             it != json.end() && it->is_string()) {
             dlaa_saved = it->get<std::string>() == "dlaa";
         }
+        if (const auto it = json.is_object() ? json.find("dlss_mode") : json.end();
+            it != json.end() && it->is_string()) {
+            const auto found = std::ranges::find(DlssModeNames, it->get<std::string>());
+            dlss_mode =
+                found != DlssModeNames.end() ? static_cast<int>(found - DlssModeNames.begin()) : 0;
+        }
         if (const auto sharpen = number(json, "sharpen_percent")) {
             sharpen_percent =
                 stepped(*sharpen, MenuPanel::SharpenStepPercent, 0, MenuPanel::MaxSharpenPercent);
@@ -1684,12 +1697,13 @@ struct OpenXrHost::Impl {
         if (std::getenv("SHADPS4_FARPOINT_DLAA") == nullptr) {
             Vulkan::FarpointDlss::SetMode(dlaa_saved ? 1 : 0);
         }
+        Vulkan::FarpointDlss::SetQuality(dlss_mode);
         Vulkan::FarpointDlss::SetSharpening(static_cast<float>(sharpen_percent) / 100.0f);
         LOG_INFO(Core_Vr,
                  "VR settings: smooth turning {}% of the game's own speed, anti-aliasing {}, "
-                 "sharpening {}% (Insert opens the menu)",
+                 "DLSS mode {}, sharpening {}% (Insert opens the menu)",
                  turn_percent, Vulkan::FarpointDlss::Mode() == 0 ? "the game's FXAA" : "DLAA",
-                 sharpen_percent);
+                 DlssModeNames[dlss_mode], sharpen_percent);
     }
 
     void SaveSettings() {
@@ -1700,6 +1714,7 @@ struct OpenXrHost::Impl {
         std::ofstream file{SettingsPath()};
         file << nlohmann::json{{"turn_percent", turn_percent},
                                {"anti_aliasing", dlaa_saved ? "dlaa" : "fxaa"},
+                               {"dlss_mode", std::string{DlssModeNames[dlss_mode]}},
                                {"sharpen_percent", sharpen_percent}}
                     .dump()
              << "\n";
@@ -1796,7 +1811,8 @@ struct OpenXrHost::Impl {
                 step = -1;
                 menu_repeat_at = now + std::chrono::milliseconds{400};
             } else if (left != right && now >= menu_repeat_at &&
-                       menu_row != MenuPanel::Row::AntiAliasing) {
+                       menu_row != MenuPanel::Row::AntiAliasing &&
+                       menu_row != MenuPanel::Row::DlssMode) {
                 step = right ? 1 : -1;
                 menu_repeat_at = now + std::chrono::milliseconds{90};
             }
@@ -1838,6 +1854,16 @@ struct OpenXrHost::Impl {
             Vulkan::FarpointDlss::SetMode(wanted);
             LOG_INFO(Core_Vr, "VR settings: anti-aliasing {}",
                      wanted == 1 ? "DLAA" : "the game's FXAA");
+            return true;
+        }
+        case MenuPanel::Row::DlssMode: {
+            const int wanted = std::clamp(dlss_mode + step, 0, MenuPanel::DlssModes - 1);
+            if (wanted == dlss_mode) {
+                return false;
+            }
+            dlss_mode = wanted;
+            Vulkan::FarpointDlss::SetQuality(dlss_mode);
+            LOG_INFO(Core_Vr, "VR settings: DLSS mode {}", DlssModeNames[dlss_mode]);
             return true;
         }
         case MenuPanel::Row::Sharpening: {
@@ -2012,6 +2038,7 @@ struct OpenXrHost::Impl {
             .turn_percent = turn_percent,
             .anti_aliasing = static_cast<MenuPanel::AntiAliasing>(
                 std::clamp(Vulkan::FarpointDlss::Mode(), 0, 2)),
+            .dlss_mode = dlss_mode,
             .sharpen_percent = sharpen_percent,
             .selected = menu_row,
         };

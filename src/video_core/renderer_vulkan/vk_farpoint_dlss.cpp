@@ -11,12 +11,14 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <cmath>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <mutex>
 #include <string_view>
 #include <thread>
+#include <utility>
 
 #include "common/assert.h"
 #include "common/logging/log.h"
@@ -44,6 +46,16 @@ std::atomic<bool> g_jitter_wanted{false};
 std::atomic<int> g_jitter_flip{-1};
 std::atomic<float> g_sharpening{0.0f};
 std::atomic<u32> g_capture_requests{0};
+std::atomic<int> g_quality{0};
+std::atomic<bool> g_upscale_failed{false};
+std::atomic<u32> g_output_width{0};
+std::atomic<u32> g_output_height{0};
+
+// By quality (see Quality()): render size / output size, and NVIDIA's perf-quality value.
+constexpr float Ratios[] = {1.0f, 2.0f / 3.0f, 0.58f, 0.5f, 1.0f / 3.0f};
+constexpr u32 NgxQualities[] = {5, 2, 1, 0, 3};
+constexpr const char* QualityNames[] = {"DLAA", "Quality", "Balanced", "Performance",
+                                        "Ultra Performance"};
 
 struct SharpenPush {
     s32 size[2];
@@ -134,6 +146,28 @@ void SetJitterFlip(int flip) {
     g_jitter_flip.store(flip & 3, std::memory_order_relaxed);
 }
 
+int Quality() {
+    return g_quality.load(std::memory_order_relaxed);
+}
+
+void SetQuality(int quality) {
+    g_quality.store(std::clamp(quality, 0, 4), std::memory_order_relaxed);
+    g_upscale_failed.store(false, std::memory_order_relaxed);
+}
+
+float UpscaleRatio() {
+    const int quality = Quality();
+    if (Mode() != 1 || quality <= 0 || g_upscale_failed.load(std::memory_order_relaxed)) {
+        return 0.0f;
+    }
+    return Ratios[quality];
+}
+
+void SetOutputSize(u32 width, u32 height) {
+    g_output_width.store(width, std::memory_order_relaxed);
+    g_output_height.store(height, std::memory_order_relaxed);
+}
+
 float Sharpening() {
     return g_sharpening.load(std::memory_order_relaxed);
 }
@@ -174,11 +208,16 @@ struct Pass::Helper {
             thread.join();
         }
 #ifdef _WIN32
-        // (Without its pipe the helper ends by itself.)
+        // (Without its pipe the helper ends by itself; a new one cannot make the pipe of the
+        // same name while it is still there.)
         if (pipe != INVALID_HANDLE_VALUE) {
             CloseHandle(pipe);
         }
         if (process != nullptr) {
+            if (WaitForSingleObject(process, 3000) != WAIT_OBJECT_0) {
+                TerminateProcess(process, 1);
+                WaitForSingleObject(process, 1000);
+            }
             CloseHandle(process);
         }
 #endif
@@ -635,16 +674,8 @@ bool Pass::MakeShared(SharedImage& image, vk::Format format, vk::ImageUsageFlags
 #endif
 }
 
-bool Pass::CreateImages(u32 new_width, u32 new_height) {
+bool Pass::CreateImages(const Setup& wanted) {
     if (images_failed) {
-        return false;
-    }
-    if (width != 0) {
-        // (Images of another size may still be in use by queued work, and the helper has these:
-        // DLAA does not follow a change of the eyes' size.)
-        LOG_ERROR(Render_Vulkan, "Farpoint DLAA: the eyes changed size ({}x{} -> {}x{}): off",
-                  width, height, new_width, new_height);
-        images_failed = true;
         return false;
     }
     const vk::ImageUsageFlags storage =
@@ -659,17 +690,149 @@ bool Pass::CreateImages(u32 new_width, u32 new_height) {
     };
     for (EyeImages& e : eyes) {
         for (u32 kind = 0; kind < Kinds; ++kind) {
-            if (!MakeShared(e.images[kind], Formats[kind], usages[kind], new_width, new_height,
-                            Names[kind])) {
+            const bool output = kind == Output;
+            if (!MakeShared(e.images[kind], Formats[kind], usages[kind],
+                            output ? wanted.output_width : wanted.width,
+                            output ? wanted.output_height : wanted.height, Names[kind])) {
                 images_failed = true;
                 return false;
             }
         }
         e.reset = true;
+        e.prepared = false;
     }
-    width = new_width;
-    height = new_height;
-    LOG_INFO(Render_Vulkan, "Farpoint DLAA: images for eyes of {}x{} made", width, height);
+    setup = wanted;
+    LOG_INFO(Render_Vulkan, "Farpoint DLAA: images for eyes of {}x{} made (output {}x{})",
+             setup.width, setup.height, setup.output_width, setup.output_height);
+    return true;
+}
+
+void Pass::DestroyImages() {
+    for (EyeImages& e : eyes) {
+        for (SharedImage& image : e.images) {
+            if (image.view) {
+                device.destroyImageView(image.view);
+            }
+            if (image.image) {
+                device.destroyImage(image.image);
+            }
+            if (image.memory) {
+                device.freeMemory(image.memory);
+            }
+#ifdef _WIN32
+            if (image.handle != 0) {
+                CloseHandle(reinterpret_cast<HANDLE>(image.handle));
+            }
+#endif
+            image = SharedImage{};
+        }
+        e.prepared = false;
+    }
+    setup = Setup{};
+}
+
+bool Pass::CreatePresentSlots(u32 new_width, u32 new_height) {
+    for (PresentSlot& slot : present_slots) {
+        for (u32 eye = 0; eye < 2; ++eye) {
+            slot.images[eye] =
+                std::make_unique<VideoCore::UniqueImage>(device, instance.GetAllocator());
+            slot.images[eye]->Create(vk::ImageCreateInfo{
+                .imageType = vk::ImageType::e2D,
+                .format = vk::Format::eR16G16B16A16Sfloat,
+                .extent{.width = new_width, .height = new_height, .depth = 1},
+                .mipLevels = 1,
+                .arrayLayers = 1,
+                .samples = vk::SampleCountFlagBits::e1,
+                .tiling = vk::ImageTiling::eOptimal,
+                .usage = vk::ImageUsageFlagBits::eStorage | vk::ImageUsageFlagBits::eSampled |
+                         vk::ImageUsageFlagBits::eTransferDst,
+                .sharingMode = vk::SharingMode::eExclusive,
+                .initialLayout = vk::ImageLayout::eUndefined,
+            });
+            SetObjectName(device, vk::Image{*slot.images[eye]}, "Farpoint DLSS eye {}", eye);
+            const auto make_view = [&](vk::ComponentSwizzle alpha) {
+                const auto [result, view] = device.createImageView(vk::ImageViewCreateInfo{
+                    .image = *slot.images[eye],
+                    .viewType = vk::ImageViewType::e2D,
+                    .format = vk::Format::eR16G16B16A16Sfloat,
+                    .components{.a = alpha},
+                    .subresourceRange{
+                        .aspectMask = vk::ImageAspectFlagBits::eColor,
+                        .levelCount = 1,
+                        .layerCount = 1,
+                    },
+                });
+                return result == vk::Result::eSuccess ? view : vk::ImageView{};
+            };
+            slot.storage_views[eye] = make_view(vk::ComponentSwizzle::eIdentity);
+            // (Alpha left out, as for the game's own picture: see Presenter::PrepareHmdFrame.)
+            slot.views[eye] = make_view(vk::ComponentSwizzle::eOne);
+            if (!slot.storage_views[eye] || !slot.views[eye]) {
+                return false;
+            }
+            slot.initialized[eye] = false;
+            slot.frame[eye] = 0;
+        }
+        slot.address = 0;
+    }
+    present_width = new_width;
+    present_height = new_height;
+    return true;
+}
+
+void Pass::DestroyPresentSlots() {
+    for (PresentSlot& slot : present_slots) {
+        for (u32 eye = 0; eye < 2; ++eye) {
+            if (slot.views[eye]) {
+                device.destroyImageView(slot.views[eye]);
+            }
+            if (slot.storage_views[eye]) {
+                device.destroyImageView(slot.storage_views[eye]);
+            }
+            slot.views[eye] = {};
+            slot.storage_views[eye] = {};
+            slot.images[eye].reset();
+            slot.frame[eye] = 0;
+        }
+        slot.address = 0;
+    }
+    present_width = 0;
+    present_height = 0;
+}
+
+bool Pass::Reconfigure(const Setup& wanted) {
+    g_jitter_wanted.store(false, std::memory_order_relaxed);
+    if (setup.width != 0 || present_width != 0) {
+        // Whatever is queued (and the helper's work it waits for) is finished first.
+        scheduler.EndRendering();
+        scheduler.Finish();
+        helper.reset();
+        if (capture && !capture->writing.load()) {
+            // (A finished capture's buffer was let go by its writer.)
+            if (capture->frames < CaptureFrames) {
+                device.unmapMemory(capture->memory);
+                device.destroyBuffer(capture->buffer);
+                device.freeMemory(capture->memory);
+            }
+            capture.reset();
+        }
+        DestroyImages();
+        DestroyPresentSlots();
+    }
+    if (!CreateImages(wanted)) {
+        return false;
+    }
+    if (wanted.output_width != wanted.width &&
+        !CreatePresentSlots(wanted.output_width, wanted.output_height)) {
+        LOG_ERROR(Render_Vulkan, "Farpoint DLSS: the full-size pictures could not be made");
+        DestroyPresentSlots();
+        images_failed = true;
+        return false;
+    }
+    const int quality = std::clamp(Quality(), 0, 4);
+    LOG_INFO(Render_Vulkan, "Farpoint DLSS: {} for eyes drawn at {}x{}, shown at {}x{}",
+             wanted.output_width != wanted.width ? QualityNames[quality] : "DLAA", wanted.width,
+             wanted.height, wanted.output_width, wanted.output_height);
     return true;
 }
 
@@ -730,14 +893,18 @@ bool Pass::StartHelper() {
     hello.magic = Protocol::Magic;
     hello.version = Protocol::Version;
     hello.type = Protocol::Type::Hello;
-    hello.width = width;
-    hello.height = height;
+    hello.width = setup.width;
+    hello.height = setup.height;
+    hello.output_width = setup.output_width;
+    hello.output_height = setup.output_height;
+    // DLAA works on the HDR scene; upscaling on the tone-mapped picture.
+    hello.hdr = setup.output_width == setup.width ? 1 : 0;
     const auto ids = instance.GetPhysicalDevice()
                          .getProperties2<vk::PhysicalDeviceProperties2,
                                          vk::PhysicalDeviceIDProperties>();
     const auto& id = ids.get<vk::PhysicalDeviceIDProperties>();
     std::copy(id.deviceLUID.begin(), id.deviceLUID.end(), hello.adapter_luid);
-    hello.quality = 5; // DLAA
+    hello.quality = setup.quality;
     hello.preset = 0;
     std::array<u64, 2 * Protocol::ImagesPerEye> handles{};
     for (u32 eye = 0; eye < 2; ++eye) {
@@ -938,6 +1105,93 @@ void Pass::Off() {
     }
 }
 
+bool Pass::SendJob(vk::CommandBuffer cmdbuf, int eye, float jitter_x, float jitter_y, bool reset) {
+    constexpr auto Transfer = vk::PipelineStageFlagBits2::eTransfer;
+    constexpr auto Compute = vk::PipelineStageFlagBits2::eComputeShader;
+    constexpr auto ShaderRw = vk::AccessFlagBits2::eShaderRead | vk::AccessFlagBits2::eShaderWrite;
+    constexpr auto Read = vk::AccessFlagBits2::eShaderRead | vk::AccessFlagBits2::eTransferRead;
+    EyeImages& e = eyes[eye];
+    // The inputs to the helper; its output image goes to it as well the first time.
+    Give(cmdbuf, e.images[Color], vk::ImageLayout::eGeneral, Compute | Transfer, ShaderRw | Read);
+    Give(cmdbuf, e.images[Motion], vk::ImageLayout::eGeneral, Compute | Transfer,
+         vk::AccessFlagBits2::eShaderWrite | Read);
+    Give(cmdbuf, e.images[Depth], vk::ImageLayout::eGeneral, Compute | Transfer,
+         vk::AccessFlagBits2::eShaderWrite | Read);
+    if (!e.images[Output].external) {
+        Give(cmdbuf, e.images[Output], vk::ImageLayout::eGeneral, vk::PipelineStageFlagBits2::eNone,
+             vk::AccessFlagBits2::eNone);
+    }
+    const u64 job = ++jobs;
+    SubmitInfo submit{};
+    submit.AddSignal(to_helper, job);
+    scheduler.Flush(submit);
+
+    Protocol::Job message{};
+    message.magic = Protocol::Magic;
+    message.type = Protocol::Type::Job;
+    message.job = job;
+    message.eye = static_cast<u32>(eye);
+    message.reset = e.reset || reset ? 1 : 0;
+    const int flip = JitterFlip();
+    message.jitter_x = (flip & 1) != 0 ? -jitter_x : jitter_x;
+    message.jitter_y = (flip & 2) != 0 ? -jitter_y : jitter_y;
+    helper->sent_at.store(NowMs());
+    helper->sent.store(job);
+    // (From here every submission waits for the helper's output of this job.)
+    wait_for.store(job, std::memory_order_release);
+    e.reset = false;
+#ifdef _WIN32
+    DWORD written = 0;
+    if (!WriteFile(helper->pipe, &message, sizeof(message), &written, nullptr) ||
+        written != sizeof(message)) {
+        std::scoped_lock lock{helper->fail_mutex};
+        if (helper->state.load() != Helper::State::Failed) {
+            helper->state.store(Helper::State::Failed);
+            LOG_ERROR(Render_Vulkan, "Farpoint DLAA: the helper cannot be reached: off");
+            const auto [counter_result, reached] = device.getSemaphoreCounterValue(from_helper);
+            if (counter_result == vk::Result::eSuccess && reached < job) {
+                (void)device.signalSemaphore(
+                    vk::SemaphoreSignalInfo{.semaphore = from_helper, .value = job});
+            }
+        }
+        return false;
+    }
+#endif
+    return true;
+}
+
+void Pass::Sharpen(vk::CommandBuffer cmdbuf, vk::ImageView source, vk::ImageView target,
+                   u32 sharpen_width, u32 sharpen_height, float sharpness) {
+    const std::array sharpen_infos{
+        vk::DescriptorImageInfo{.imageView = source, .imageLayout = vk::ImageLayout::eGeneral},
+        vk::DescriptorImageInfo{.imageView = target, .imageLayout = vk::ImageLayout::eGeneral},
+    };
+    const std::array sharpen_writes{
+        vk::WriteDescriptorSet{
+            .dstBinding = 0,
+            .descriptorCount = 1,
+            .descriptorType = vk::DescriptorType::eStorageImage,
+            .pImageInfo = &sharpen_infos[0],
+        },
+        vk::WriteDescriptorSet{
+            .dstBinding = 1,
+            .descriptorCount = 1,
+            .descriptorType = vk::DescriptorType::eStorageImage,
+            .pImageInfo = &sharpen_infos[1],
+        },
+    };
+    const SharpenPush sharpen_push{
+        .size = {static_cast<s32>(sharpen_width), static_cast<s32>(sharpen_height)},
+        .sharpness = sharpness,
+    };
+    cmdbuf.bindPipeline(vk::PipelineBindPoint::eCompute, sharpen_pipeline.get());
+    cmdbuf.pushDescriptorSetKHR(vk::PipelineBindPoint::eCompute, sharpen_layout.get(), 0,
+                                sharpen_writes);
+    cmdbuf.pushConstants(sharpen_layout.get(), vk::ShaderStageFlagBits::eCompute, 0,
+                         sizeof(SharpenPush), &sharpen_push);
+    cmdbuf.dispatch((sharpen_width + 7) / 8, (sharpen_height + 7) / 8, 1);
+}
+
 bool Pass::Apply(int eye, u32 eye_width, u32 eye_height, VideoCore::Image& scene,
                  VideoCore::Image& depth, vk::ImageView depth_view, const Camera& camera) {
     const int mode = Mode();
@@ -966,9 +1220,35 @@ bool Pass::Apply(int eye, u32 eye_width, u32 eye_height, VideoCore::Image& scene
         }
         return false;
     }
-    if ((eye_width != width || eye_height != height) && !CreateImages(eye_width, eye_height)) {
+
+    // What the images are to be: DLAA at the eyes' size, or upscaling to the game's full size
+    // once the game draws smaller. (While the game changes size, eyes of the size not wanted
+    // are left as they are, so the helper is made anew only once.)
+    const float ratio = mode == 1 ? UpscaleRatio() : 0.0f;
+    const u32 full_width = g_output_width.load(std::memory_order_relaxed);
+    const u32 full_height = g_output_height.load(std::memory_order_relaxed);
+    Setup wanted{.width = eye_width,
+                 .height = eye_height,
+                 .output_width = eye_width,
+                 .output_height = eye_height,
+                 .quality = 5};
+    if (ratio > 0.0f) {
+        // (The game's render size for the ratio: see Upscale in vr_tracker.cpp.)
+        const u32 expected = std::max<u32>(
+            64, static_cast<u32>(std::lround(static_cast<double>(full_width) * ratio)));
+        if (full_width == 0 || eye_width != expected) {
+            return false; // not yet drawn at the size for this quality
+        }
+        wanted.output_width = full_width;
+        wanted.output_height = full_height;
+        wanted.quality = NgxQualities[std::clamp(Quality(), 0, 4)];
+    } else if (full_width != 0 && eye_width < full_width) {
+        return false; // not yet back to the full size
+    }
+    if (wanted != setup && (images_failed || !Reconfigure(wanted))) {
         return false;
     }
+    const bool upscaling = setup.output_width != setup.width;
     if (mode == 1) {
         if (!helper && !StartHelper()) {
             static bool said = false;
@@ -978,8 +1258,15 @@ bool Pass::Apply(int eye, u32 eye_width, u32 eye_height, VideoCore::Image& scene
             }
             return false;
         }
-        if (!helper || helper->state.load() != Helper::State::Ready) {
+        const auto state = helper ? helper->state.load() : Helper::State::Failed;
+        if (state != Helper::State::Ready) {
             g_jitter_wanted.store(false, std::memory_order_relaxed);
+            if (state == Helper::State::Failed && upscaling &&
+                !g_upscale_failed.exchange(true, std::memory_order_relaxed)) {
+                LOG_ERROR(Render_Vulkan,
+                          "Farpoint DLSS: upscaling given up (the helper failed); the game "
+                          "draws at its full size again");
+            }
             return false;
         }
     }
@@ -987,8 +1274,8 @@ bool Pass::Apply(int eye, u32 eye_width, u32 eye_height, VideoCore::Image& scene
     if (const u32 requests = g_capture_requests.load(std::memory_order_relaxed);
         requests != capture_requests_seen && eye == 0) {
         capture_requests_seen = requests;
-        if (mode != 1) {
-            LOG_WARNING(Render_Vulkan, "Farpoint DLAA: a capture needs DLAA on");
+        if (mode != 1 || upscaling) {
+            LOG_WARNING(Render_Vulkan, "Farpoint DLAA: a capture needs DLAA on (not upscaling)");
         } else if (capture && capture->writing.load()) {
             LOG_WARNING(Render_Vulkan, "Farpoint DLAA: the last capture is still being written");
         } else {
@@ -1009,12 +1296,14 @@ bool Pass::Apply(int eye, u32 eye_width, u32 eye_height, VideoCore::Image& scene
             }
         }
     }
-    const bool capturing = mode == 1 && eye == 0 && capture && !capture->writing.load() &&
-                           capture->frames < CaptureFrames;
+    const bool capturing = mode == 1 && !upscaling && eye == 0 && capture &&
+                           !capture->writing.load() && capture->frames < CaptureFrames;
 
     scheduler.EndRendering();
-    runtime.Transit(&scene, vk::ImageLayout::eTransferSrcOptimal,
-                    vk::PipelineStageFlagBits2::eTransfer, vk::AccessFlagBits2::eTransferRead);
+    if (!upscaling) {
+        runtime.Transit(&scene, vk::ImageLayout::eTransferSrcOptimal,
+                        vk::PipelineStageFlagBits2::eTransfer, vk::AccessFlagBits2::eTransferRead);
+    }
     runtime.Transit(&depth, vk::ImageLayout::eDepthStencilReadOnlyOptimal,
                     vk::PipelineStageFlagBits2::eComputeShader,
                     vk::AccessFlagBits2::eShaderRead);
@@ -1035,19 +1324,25 @@ bool Pass::Apply(int eye, u32 eye_width, u32 eye_height, VideoCore::Image& scene
     constexpr auto Compute = vk::PipelineStageFlagBits2::eComputeShader;
     constexpr auto ShaderRw = vk::AccessFlagBits2::eShaderRead | vk::AccessFlagBits2::eShaderWrite;
 
-    // The eye's colour, on its own; then motion vectors and depth (and, in mode 2, the tint).
-    Take(cmdbuf, color, vk::ImageLayout::eTransferDstOptimal, Transfer,
-         vk::AccessFlagBits2::eTransferWrite);
-    cmdbuf.copyImage(scene.GetImage(), vk::ImageLayout::eTransferSrcOptimal, color.image,
-                     vk::ImageLayout::eTransferDstOptimal,
-                     vk::ImageCopy{
-                         .srcSubresource = color_layer,
-                         .srcOffset = {origin, 0, 0},
-                         .dstSubresource = color_layer,
-                         .extent = {eye_width, eye_height, 1},
-                     });
-    Barrier(cmdbuf, color.image, vk::ImageLayout::eTransferDstOptimal, vk::ImageLayout::eGeneral,
-            Transfer, vk::AccessFlagBits2::eTransferWrite, Compute, ShaderRw);
+    // The eye's colour, on its own (while upscaling it comes at the FXAA draw); then motion
+    // vectors and depth (and, in mode 2, the tint).
+    if (upscaling) {
+        Take(cmdbuf, color, vk::ImageLayout::eGeneral, Compute, ShaderRw);
+    } else {
+        Take(cmdbuf, color, vk::ImageLayout::eTransferDstOptimal, Transfer,
+             vk::AccessFlagBits2::eTransferWrite);
+        cmdbuf.copyImage(scene.GetImage(), vk::ImageLayout::eTransferSrcOptimal, color.image,
+                         vk::ImageLayout::eTransferDstOptimal,
+                         vk::ImageCopy{
+                             .srcSubresource = color_layer,
+                             .srcOffset = {origin, 0, 0},
+                             .dstSubresource = color_layer,
+                             .extent = {eye_width, eye_height, 1},
+                         });
+        Barrier(cmdbuf, color.image, vk::ImageLayout::eTransferDstOptimal,
+                vk::ImageLayout::eGeneral, Transfer, vk::AccessFlagBits2::eTransferWrite, Compute,
+                ShaderRw);
+    }
     Take(cmdbuf, motion, vk::ImageLayout::eGeneral, Compute, vk::AccessFlagBits2::eShaderWrite);
     Take(cmdbuf, depth_copy, vk::ImageLayout::eGeneral, Compute,
          vk::AccessFlagBits2::eShaderWrite);
@@ -1102,6 +1397,17 @@ bool Pass::Apply(int eye, u32 eye_width, u32 eye_height, VideoCore::Image& scene
                          sizeof(Push), &push);
     cmdbuf.dispatch((eye_width + 7) / 8, (eye_height + 7) / 8, 1);
 
+    if (upscaling) {
+        // Kept for the FXAA draw (FinishUpscale).
+        e.prepared = true;
+        e.origin = origin;
+        e.jitter_x = camera.jitter_x;
+        e.jitter_y = camera.jitter_y;
+        e.camera_reset = camera.reset;
+        runtime.FlushBarriers();
+        return true;
+    }
+
     vk::Image result = color.image;
     vk::ImageLayout output_layout = vk::ImageLayout::eTransferSrcOptimal;
     if (mode == 2) {
@@ -1112,52 +1418,7 @@ bool Pass::Apply(int eye, u32 eye_width, u32 eye_height, VideoCore::Image& scene
         if (capturing) {
             CaptureInputs(cmdbuf, e, camera);
         }
-        // The inputs to the helper; its output image goes to it as well the first time.
-        constexpr auto Read = vk::AccessFlagBits2::eShaderRead | vk::AccessFlagBits2::eTransferRead;
-        Give(cmdbuf, color, vk::ImageLayout::eGeneral, Compute | Transfer, ShaderRw | Read);
-        Give(cmdbuf, motion, vk::ImageLayout::eGeneral, Compute | Transfer,
-             vk::AccessFlagBits2::eShaderWrite | Read);
-        Give(cmdbuf, depth_copy, vk::ImageLayout::eGeneral, Compute | Transfer,
-             vk::AccessFlagBits2::eShaderWrite | Read);
-        if (!output.external) {
-            Give(cmdbuf, output, vk::ImageLayout::eGeneral, vk::PipelineStageFlagBits2::eNone,
-                 vk::AccessFlagBits2::eNone);
-        }
-        const u64 job = ++jobs;
-        SubmitInfo submit{};
-        submit.AddSignal(to_helper, job);
-        scheduler.Flush(submit);
-
-        Protocol::Job message{};
-        message.magic = Protocol::Magic;
-        message.type = Protocol::Type::Job;
-        message.job = job;
-        message.eye = static_cast<u32>(eye);
-        message.reset = e.reset || camera.reset ? 1 : 0;
-        const int flip = JitterFlip();
-        message.jitter_x = (flip & 1) != 0 ? -camera.jitter_x : camera.jitter_x;
-        message.jitter_y = (flip & 2) != 0 ? -camera.jitter_y : camera.jitter_y;
-        helper->sent_at.store(NowMs());
-        helper->sent.store(job);
-        // (From here every submission waits for the helper's output of this job.)
-        wait_for.store(job, std::memory_order_release);
-#ifdef _WIN32
-        DWORD written = 0;
-        if (!WriteFile(helper->pipe, &message, sizeof(message), &written, nullptr) ||
-            written != sizeof(message)) {
-            std::scoped_lock lock{helper->fail_mutex};
-            if (helper->state.load() != Helper::State::Failed) {
-                helper->state.store(Helper::State::Failed);
-                LOG_ERROR(Render_Vulkan, "Farpoint DLAA: the helper cannot be reached: off");
-                const auto [counter_result, reached] = device.getSemaphoreCounterValue(from_helper);
-                if (counter_result == vk::Result::eSuccess && reached < job) {
-                    (void)device.signalSemaphore(
-                        vk::SemaphoreSignalInfo{.semaphore = from_helper, .value = job});
-                }
-            }
-        }
-#endif
-        e.reset = false;
+        (void)SendJob(cmdbuf, eye, camera.jitter_x, camera.jitter_y, camera.reset);
 
         cmdbuf = scheduler.CommandBuffer();
         const float sharpness = Sharpening();
@@ -1169,36 +1430,7 @@ bool Pass::Apply(int eye, u32 eye_width, u32 eye_height, VideoCore::Image& scene
             Take(cmdbuf, color, vk::ImageLayout::eGeneral, Compute,
                  vk::AccessFlagBits2::eShaderWrite);
             output_layout = vk::ImageLayout::eGeneral;
-            const std::array sharpen_infos{
-                vk::DescriptorImageInfo{.imageView = output.view,
-                                        .imageLayout = vk::ImageLayout::eGeneral},
-                vk::DescriptorImageInfo{.imageView = color.view,
-                                        .imageLayout = vk::ImageLayout::eGeneral},
-            };
-            const std::array sharpen_writes{
-                vk::WriteDescriptorSet{
-                    .dstBinding = 0,
-                    .descriptorCount = 1,
-                    .descriptorType = vk::DescriptorType::eStorageImage,
-                    .pImageInfo = &sharpen_infos[0],
-                },
-                vk::WriteDescriptorSet{
-                    .dstBinding = 1,
-                    .descriptorCount = 1,
-                    .descriptorType = vk::DescriptorType::eStorageImage,
-                    .pImageInfo = &sharpen_infos[1],
-                },
-            };
-            const SharpenPush sharpen_push{
-                .size = {static_cast<s32>(eye_width), static_cast<s32>(eye_height)},
-                .sharpness = sharpness,
-            };
-            cmdbuf.bindPipeline(vk::PipelineBindPoint::eCompute, sharpen_pipeline.get());
-            cmdbuf.pushDescriptorSetKHR(vk::PipelineBindPoint::eCompute, sharpen_layout.get(), 0,
-                                        sharpen_writes);
-            cmdbuf.pushConstants(sharpen_layout.get(), vk::ShaderStageFlagBits::eCompute, 0,
-                                 sizeof(SharpenPush), &sharpen_push);
-            cmdbuf.dispatch((eye_width + 7) / 8, (eye_height + 7) / 8, 1);
+            Sharpen(cmdbuf, output.view, color.view, eye_width, eye_height, sharpness);
             Barrier(cmdbuf, color.image, vk::ImageLayout::eGeneral,
                     vk::ImageLayout::eTransferSrcOptimal, Compute,
                     vk::AccessFlagBits2::eShaderWrite, Transfer,
@@ -1238,6 +1470,144 @@ bool Pass::Apply(int eye, u32 eye_width, u32 eye_height, VideoCore::Image& scene
                     vk::PipelineStageFlagBits2::eAllCommands, vk::AccessFlagBits2::eShaderRead);
     runtime.FlushBarriers();
     return true;
+}
+
+bool Pass::FinishUpscale(int eye, VideoCore::Image& picture, VAddr frame_address) {
+    if (eye < 0 || eye > 1) {
+        return false;
+    }
+    EyeImages& e = eyes[eye];
+    const bool prepared = std::exchange(e.prepared, false);
+    if (!prepared || Mode() != 1 || setup.output_width == setup.width || !helper ||
+        helper->state.load() != Helper::State::Ready || present_width == 0) {
+        return false;
+    }
+    if (picture.info.size.width < static_cast<u32>(e.origin) + setup.width ||
+        picture.info.size.height < setup.height || picture.info.num_samples != 1) {
+        static u32 refusals = 0;
+        if (refusals++ < 8) {
+            LOG_WARNING(Render_Vulkan,
+                        "Farpoint DLSS: the tone-mapped picture {}x{} {} does not hold eye {} "
+                        "({}x{} at {})",
+                        picture.info.size.width, picture.info.size.height,
+                        vk::to_string(picture.info.pixel_format), eye, setup.width, setup.height,
+                        e.origin);
+        }
+        return false;
+    }
+    constexpr auto Transfer = vk::PipelineStageFlagBits2::eTransfer;
+    constexpr auto Compute = vk::PipelineStageFlagBits2::eComputeShader;
+    constexpr auto ShaderRw = vk::AccessFlagBits2::eShaderRead | vk::AccessFlagBits2::eShaderWrite;
+
+    scheduler.EndRendering();
+    runtime.Transit(&picture, vk::ImageLayout::eTransferSrcOptimal, Transfer,
+                    vk::AccessFlagBits2::eTransferRead);
+    runtime.FlushBarriers();
+    vk::CommandBuffer cmdbuf = scheduler.CommandBuffer();
+
+    // The eye's tone-mapped picture into the colour image (a blit: 8 bits to half floats).
+    SharedImage& color = e.images[Color];
+    SharedImage& output = e.images[Output];
+    Take(cmdbuf, color, vk::ImageLayout::eTransferDstOptimal, Transfer,
+         vk::AccessFlagBits2::eTransferWrite);
+    const vk::ImageSubresourceLayers color_layer{
+        .aspectMask = vk::ImageAspectFlagBits::eColor,
+        .layerCount = 1,
+    };
+    const s32 w = static_cast<s32>(setup.width);
+    const s32 h = static_cast<s32>(setup.height);
+    cmdbuf.blitImage(picture.GetImage(), vk::ImageLayout::eTransferSrcOptimal, color.image,
+                     vk::ImageLayout::eTransferDstOptimal,
+                     vk::ImageBlit{
+                         .srcSubresource = color_layer,
+                         .srcOffsets = std::array{vk::Offset3D{e.origin, 0, 0},
+                                                  vk::Offset3D{e.origin + w, h, 1}},
+                         .dstSubresource = color_layer,
+                         .dstOffsets = std::array{vk::Offset3D{0, 0, 0}, vk::Offset3D{w, h, 1}},
+                     },
+                     vk::Filter::eNearest);
+    Barrier(cmdbuf, color.image, vk::ImageLayout::eTransferDstOptimal, vk::ImageLayout::eGeneral,
+            Transfer, vk::AccessFlagBits2::eTransferWrite, Compute | Transfer,
+            ShaderRw | vk::AccessFlagBits2::eTransferRead);
+    const auto picture_back = [&] {
+        // Back to what the FXAA draw had asked for.
+        runtime.Transit(&picture, vk::ImageLayout::eShaderReadOnlyOptimal,
+                        vk::PipelineStageFlagBits2::eAllCommands,
+                        vk::AccessFlagBits2::eShaderRead);
+        runtime.FlushBarriers();
+    };
+    if (!SendJob(cmdbuf, eye, e.jitter_x, e.jitter_y, e.camera_reset)) {
+        picture_back();
+        return false;
+    }
+
+    // DLSS's picture into this frame's full-size picture of the eye (sharpened on the way).
+    cmdbuf = scheduler.CommandBuffer();
+    if (eye == 0) {
+        ++present_frame;
+        next_slot = (next_slot + 1) % static_cast<u32>(present_slots.size());
+        PresentSlot& fresh = present_slots[next_slot];
+        fresh.address = frame_address;
+        fresh.frame = {};
+    }
+    PresentSlot& slot = present_slots[next_slot];
+    const bool same_frame =
+        slot.address == frame_address && (eye == 0 || slot.frame[0] == present_frame);
+    const vk::Image target = *slot.images[eye];
+    const vk::ImageLayout target_from = slot.initialized[eye]
+                                            ? vk::ImageLayout::eShaderReadOnlyOptimal
+                                            : vk::ImageLayout::eUndefined;
+    const float sharpness = Sharpening();
+    vk::ImageLayout output_layout;
+    if (sharpness > 0.0f) {
+        Take(cmdbuf, output, vk::ImageLayout::eGeneral, Compute, vk::AccessFlagBits2::eShaderRead);
+        Barrier(cmdbuf, target, target_from, vk::ImageLayout::eGeneral,
+                vk::PipelineStageFlagBits2::eFragmentShader, vk::AccessFlagBits2::eShaderRead,
+                Compute, vk::AccessFlagBits2::eShaderWrite);
+        Sharpen(cmdbuf, output.view, slot.storage_views[eye], setup.output_width,
+                setup.output_height, sharpness);
+        Barrier(cmdbuf, target, vk::ImageLayout::eGeneral, vk::ImageLayout::eShaderReadOnlyOptimal,
+                Compute, vk::AccessFlagBits2::eShaderWrite,
+                vk::PipelineStageFlagBits2::eFragmentShader, vk::AccessFlagBits2::eShaderRead);
+        output_layout = vk::ImageLayout::eGeneral;
+    } else {
+        Take(cmdbuf, output, vk::ImageLayout::eTransferSrcOptimal, Transfer,
+             vk::AccessFlagBits2::eTransferRead);
+        Barrier(cmdbuf, target, target_from, vk::ImageLayout::eTransferDstOptimal,
+                vk::PipelineStageFlagBits2::eFragmentShader, vk::AccessFlagBits2::eShaderRead,
+                Transfer, vk::AccessFlagBits2::eTransferWrite);
+        cmdbuf.copyImage(output.image, vk::ImageLayout::eTransferSrcOptimal, target,
+                         vk::ImageLayout::eTransferDstOptimal,
+                         vk::ImageCopy{
+                             .srcSubresource = color_layer,
+                             .dstSubresource = color_layer,
+                             .extent = {setup.output_width, setup.output_height, 1},
+                         });
+        Barrier(cmdbuf, target, vk::ImageLayout::eTransferDstOptimal,
+                vk::ImageLayout::eShaderReadOnlyOptimal, Transfer,
+                vk::AccessFlagBits2::eTransferWrite, vk::PipelineStageFlagBits2::eFragmentShader,
+                vk::AccessFlagBits2::eShaderRead);
+        output_layout = vk::ImageLayout::eTransferSrcOptimal;
+    }
+    slot.initialized[eye] = true;
+    slot.frame[eye] = same_frame ? present_frame : 0;
+    // Back to the helper for the next frame.
+    Give(cmdbuf, output, output_layout, Compute | Transfer,
+         vk::AccessFlagBits2::eShaderRead | vk::AccessFlagBits2::eTransferRead);
+    picture_back();
+    return true;
+}
+
+std::optional<Pass::Presented> Pass::FindPresented(VAddr frame_address) const {
+    if (Mode() != 1 || setup.output_width == setup.width || present_width == 0) {
+        return std::nullopt;
+    }
+    for (const PresentSlot& slot : present_slots) {
+        if (slot.address == frame_address && slot.frame[0] != 0 && slot.frame[0] == slot.frame[1]) {
+            return Presented{.views = slot.views, .width = present_width, .height = present_height};
+        }
+    }
+    return std::nullopt;
 }
 
 } // namespace Vulkan::FarpointDlss

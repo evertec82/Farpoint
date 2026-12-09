@@ -174,8 +174,10 @@ struct Host {
     VkDevice device{};
     uint32_t family{};
     VkQueue queue{};
-    uint32_t width{};
+    uint32_t width{}; ///< an eye, as rendered
     uint32_t height{};
+    uint32_t output_width{}; ///< an eye, as DLSS makes it
+    uint32_t output_height{};
     std::array<VkImage, 2 * P::ImagesPerEye> images{};
     std::array<VkImageView, 2 * P::ImagesPerEye> views{};
     VkSemaphore to_helper{};
@@ -449,7 +451,9 @@ bool ImportShared(Host& host, const P::Hello& hello) {
             .pNext = &external,
             .imageType = VK_IMAGE_TYPE_2D,
             .format = Formats[kind],
-            .extent = {host.width, host.height, 1},
+            .extent = kind == P::Output
+                          ? VkExtent3D{host.output_width, host.output_height, 1}
+                          : VkExtent3D{host.width, host.height, 1},
             .mipLevels = 1,
             .arrayLayers = 1,
             .samples = VK_SAMPLE_COUNT_1_BIT,
@@ -635,8 +639,8 @@ BridgeImage Describe(const Host& host, uint32_t eye, uint32_t kind) {
         .image = reinterpret_cast<uint64_t>(host.images[i]),
         .format = static_cast<uint32_t>(Formats[kind]),
         .aspect = VK_IMAGE_ASPECT_COLOR_BIT,
-        .width = host.width,
-        .height = host.height,
+        .width = kind == P::Output ? host.output_width : host.width,
+        .height = kind == P::Output ? host.output_height : host.height,
     };
 }
 
@@ -696,8 +700,11 @@ int wmain(int argc, wchar_t** argv) {
     Host host;
     host.width = hello.width;
     host.height = hello.height;
-    Log("eyes of %ux%u, quality %u, preset %u", hello.width, hello.height, hello.quality,
-        hello.preset);
+    host.output_width = hello.output_width;
+    host.output_height = hello.output_height;
+    Log("eyes of %ux%u to %ux%u, %s colour, quality %u, preset %u", hello.width,
+        hello.height, hello.output_width, hello.output_height,
+        hello.hdr ? "HDR" : "tone mapped", hello.quality, hello.preset);
     if (!LoadVulkan(host.vk) || !LoadBridge(host.bridge) || !MakeDevice(host, hello) ||
         !ImportShared(host, hello)) {
         Answer(pipe, false, "setup failed (see farpoint_dlss_host.log)");
@@ -713,11 +720,12 @@ int wmain(int argc, wchar_t** argv) {
         VkCommandBuffer cmd = Begin(host);
         for (int eye = 0; eye < 2; ++eye) {
             if (host.bridge.create_feature(host.device, cmd, eye, host.width, host.height,
-                                           host.width, host.height,
+                                           host.output_width, host.output_height,
                                            static_cast<int>(hello.quality),
                                            static_cast<int>(hello.preset),
-                                           BridgeFlagHdr | BridgeFlagDepthInverted) != 1) {
-                Answer(pipe, false, "DLAA could not be made: " + BridgeError(host));
+                                           (hello.hdr ? BridgeFlagHdr : 0u) |
+                                               BridgeFlagDepthInverted) != 1) {
+                Answer(pipe, false, "DLSS could not be made: " + BridgeError(host));
                 return 3;
             }
         }
@@ -727,7 +735,10 @@ int wmain(int argc, wchar_t** argv) {
         }
         host.vk.DeviceWaitIdle(host.device);
     }
-    Answer(pipe, true, "DLAA running for both eyes");
+    Answer(pipe, true,
+           host.output_width == host.width
+               ? "DLAA running for both eyes"
+               : "DLSS upscaling running for both eyes");
 
     uint64_t jobs = 0;
     bool failed = false;

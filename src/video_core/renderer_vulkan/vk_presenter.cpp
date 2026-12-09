@@ -879,9 +879,15 @@ HmdFrames Presenter::PrepareHmdFrame(std::span<const AmdGpu::Image, 2> eye_textu
     }
     ++logged_frames;
 
+    // Farpoint, DLSS upscaling: the game drew this frame smaller, and full-size pictures of both
+    // eyes were made for it (see FarpointDlss); they are shown in place of the game's.
+    const auto upscaled =
+        packed_stereo ? rasterizer->FarpointUpscaled(eye_textures[0].Address()) : std::nullopt;
+    const bool packed = packed_stereo && !upscaled;
     const auto& left_info = texture_cache.GetImage(image_ids[0]).info;
-    eye_width = packed_stereo ? left_info.size.width / 2 : left_info.size.width;
-    eye_height = left_info.size.height;
+    eye_width = upscaled ? upscaled->width
+                         : (packed_stereo ? left_info.size.width / 2 : left_info.size.width);
+    eye_height = upscaled ? upscaled->height : left_info.size.height;
 
     // With a VR host attached the frame goes into one of its buffers instead of the window. A
     // headset of the machine's own gets a frame of its own next to the window's: the eyes'
@@ -997,7 +1003,7 @@ HmdFrames Presenter::PrepareHmdFrame(std::span<const AmdGpu::Image, 2> eye_textu
         auto& image = texture_cache.GetImage(image_ids[eye]);
         runtime.Transit(&image, vk::ImageLayout::eShaderReadOnlyOptimal, vk::PipelineStageFlagBits2::eFragmentShader, vk::AccessFlagBits2::eShaderRead);
     runtime.FlushBarriers();
-        eye_views[eye] = *image.FindView(view_info).image_view;
+        eye_views[eye] = upscaled ? upscaled->views[eye] : *image.FindView(view_info).image_view;
     }
     std::array<vk::ImageView, 2> overlay_views{};
     if (overlay_textures) {
@@ -1021,7 +1027,7 @@ HmdFrames Presenter::PrepareHmdFrame(std::span<const AmdGpu::Image, 2> eye_textu
                     .offset{.x = static_cast<s32>(eye * half_width), .y = 0},
                     .extent{.width = half_width, .height = target.height},
                 },
-                .source_uv = Core::Vr::EyeSourceUv(packed_stereo, eye),
+                .source_uv = Core::Vr::EyeSourceUv(packed, eye),
             };
         }
         return regions;
@@ -1062,7 +1068,7 @@ HmdFrames Presenter::PrepareHmdFrame(std::span<const AmdGpu::Image, 2> eye_textu
                                     .y = clip.offset.y},
                             .extent{.width = region.clip_width, .height = clip.extent.height},
                         },
-                    .source_uv = Core::Vr::EyeSourceUv(packed_stereo, eye),
+                    .source_uv = Core::Vr::EyeSourceUv(packed, eye),
                 };
             };
             const std::array regions{region_for(0), region_for(1)};
@@ -1076,7 +1082,7 @@ HmdFrames Presenter::PrepareHmdFrame(std::span<const AmdGpu::Image, 2> eye_textu
                                                        .area = content,
                                                        .clip = clip,
                                                        .source_uv =
-                                                           Core::Vr::EyeSourceUv(packed_stereo, 0)},
+                                                           Core::Vr::EyeSourceUv(packed, 0)},
             };
             pp_pass.Render(cmdbuf, regions, *frame, hmd_settings);
         } else {

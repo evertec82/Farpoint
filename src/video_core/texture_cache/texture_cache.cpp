@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 #include <atomic>
+#include <bit>
 #include <limits>
 #include <mutex>
 #include <vector>
@@ -41,6 +42,10 @@ namespace Common {
 // lives in the smaller copies a texture carries for distance.
 std::atomic<int> g_full_size_textures{0}; // 0 off; 1 largest copy only; 2 no bias only;
                                           // 3 16x anisotropic filtering everywhere
+// Farpoint, DLSS upscaling: added to the level bias of the samplers with anisotropic filtering
+// (the game's world and lightmap textures), log2(render width / output width), so textures keep
+// the detail of the output size while the scene is drawn smaller.
+std::atomic<float> g_upscale_lod_bias{0.0f};
 // Ctrl+Shift+V: one class of textures is shown at its largest level only (see FindTexture).
 std::atomic<int> g_top_level_class{0};
 // Ctrl+Shift+X: write out the textures the next two seconds of draws read.
@@ -1631,12 +1636,14 @@ vk::Sampler TextureCache::GetSampler(const AmdGpu::Sampler& sharp,
                                      const bool is_depth) {
     // Compare and plain uses of one S# need separate samplers.
     const int full_size_only = Common::g_full_size_textures.load(std::memory_order_relaxed);
+    const float extra_lod_bias = Common::g_upscale_lod_bias.load(std::memory_order_relaxed);
     const u64 hash = HashCombine(XXH3_64bits(&sharp, sizeof(sharp)),
-                                 u64(is_depth) | (u64(full_size_only) << 1));
+                                 u64(is_depth) | (u64(full_size_only) << 1) |
+                                     (u64(std::bit_cast<u32>(extra_lod_bias)) << 8));
     const auto [it, new_sampler] = samplers.try_emplace(hash);
     if (new_sampler) {
-        it->second =
-            slot_samplers.Insert(instance, sharp, border_color_base, is_depth, full_size_only);
+        it->second = slot_samplers.Insert(instance, sharp, border_color_base, is_depth,
+                                          full_size_only, extra_lod_bias);
         Sampler& sampler = slot_samplers[it->second];
         sampler.hash = hash;
         sampler_lru_cache.Insert(sampler, gc_tick);

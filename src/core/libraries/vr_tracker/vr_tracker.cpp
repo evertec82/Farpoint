@@ -47,6 +47,7 @@ extern std::atomic<int> g_full_size_textures; // video_core/texture_cache/textur
 extern std::atomic<u32> g_texture_capture_requests;
 extern std::atomic<int> g_top_level_class;
 extern std::atomic<u32> g_texture_refresh_requests;
+extern std::atomic<float> g_upscale_lod_bias;
 } // namespace Common
 
 namespace Vulkan::FarpointDlss { // video_core/renderer_vulkan/vk_farpoint_dlss.cpp
@@ -56,6 +57,8 @@ bool JitterWanted();
 int JitterFlip();
 void SetJitterFlip(int flip);
 void RequestCapture();
+float UpscaleRatio();
+void SetOutputSize(u32 width, u32 height);
 } // namespace Vulkan::FarpointDlss
 
 namespace Libraries::VrTracker {
@@ -1483,13 +1486,13 @@ static void Parse() {
     }
 }
 
-static void Apply(u64 base) {
+/// One setting held at its wanted value (or at the game's, when switched off).
+static void ApplyOne(u64 base, Held& held) {
     using FindFn = u8*(PS4_SYSV_ABI*)(u8* manager, const char16_t* name);
     using DataFn = u8*(PS4_SYSV_ABI*)(u8* variable);
-    for (u32 index = 0; index < g_count; ++index) {
-        Held& held = g_held[index];
+    {
         if (held.given_up) {
-            continue;
+            return;
         }
         if (held.data == nullptr) {
             u8* const manager = Read<u8*>(reinterpret_cast<const u8*>(base + Manager));
@@ -1506,7 +1509,7 @@ static void Apply(u64 base) {
                 LOG_WARNING(Lib_VrTracker, "Farpoint setting {}: the game has none by that name",
                             held.name);
                 held.given_up = true;
-                continue;
+                return;
             }
             const u8* const table = Read<const u8*>(variable);
             held.variable = variable;
@@ -1519,7 +1522,7 @@ static void Apply(u64 base) {
             // (+0x60) at the console's priority, on the game thread only.
             if (std::this_thread::get_id() != g_game_thread) {
                 g_text_pending.store(true, std::memory_order_relaxed);
-                continue;
+                return;
             }
             using GetIntFn = s32(PS4_SYSV_ABI*)(u8* variable);
             using GetFloatFn = float(PS4_SYSV_ABI*)(u8* variable);
@@ -1558,7 +1561,7 @@ static void Apply(u64 base) {
                 LOG_INFO(Lib_VrTracker, "Farpoint setting {}: set to {} from text (it was {})",
                          held.name, wanted, had);
             }
-            continue;
+            return;
         }
         if (held.is_float) {
             const float game = Read<float>(held.data);
@@ -1590,6 +1593,66 @@ static void Apply(u64 base) {
             }
         }
     }
+}
+
+static void Apply(u64 base) {
+    for (u32 index = 0; index < g_count; ++index) {
+        ApplyOne(base, g_held[index]);
+    }
+}
+
+// DLSS upscaling (see FarpointDlss): the game is made to draw each eye at the render size of the
+// chosen quality, with as many camera offsets a cycle as DLSS asks for at that size, and the
+// textures' level bias lowered to match. The full size is the game's own: its screen
+// percentage as found at start (280 in the PC VR release) of the headset panel the emulator
+// reports (1920x1080 for both eyes; core/libraries/hmd/hmd.cpp), rounded up as the game does.
+[[maybe_unused]] static void Upscale(u64 base) {
+    constexpr double PanelWidth = 1920.0;
+    constexpr double PanelHeight = 1080.0;
+    static Held percent{.name = "r.ScreenPercentage", .is_float = true, .on = false};
+    static Held samples{.name = "r.TemporalAASamples", .on = false};
+    static float last_ratio = -1.0f;
+    static u32 full_width = 0;
+    if (!percent.has_was) {
+        ApplyOne(base, percent);
+        if (!percent.has_was || percent.given_up) {
+            return;
+        }
+        const double base_percent = percent.was_f;
+        full_width = static_cast<u32>(std::ceil(PanelWidth * base_percent / 100.0 - 1e-3)) / 2;
+        const u32 full_height =
+            static_cast<u32>(std::ceil(PanelHeight * base_percent / 100.0 - 1e-3));
+        Vulkan::FarpointDlss::SetOutputSize(full_width, full_height);
+        LOG_INFO(Lib_VrTracker, "Farpoint DLSS: the game's own eye size is {}x{} ({}%)", full_width,
+                 full_height, base_percent);
+    }
+    const float ratio = Vulkan::FarpointDlss::UpscaleRatio();
+    if (ratio != last_ratio) {
+        last_ratio = ratio;
+        const bool on = ratio > 0.0f && full_width != 0;
+        percent.on = on;
+        samples.on = on;
+        float bias = 0.0f;
+        if (on) {
+            // An even width for both eyes together (the right eye then starts exactly at its
+            // middle), a quarter pixel short of it so the game's rounding up lands on it.
+            const u32 eye_width = std::max<u32>(
+                64, static_cast<u32>(std::lround(static_cast<double>(full_width) * ratio)));
+            percent.f = static_cast<float>((2.0 * eye_width - 0.25) * 100.0 / PanelWidth);
+            samples.i =
+                std::clamp<s32>(static_cast<s32>(std::lround(8.0 / (ratio * ratio))), 8, 255);
+            bias = std::log2(static_cast<float>(eye_width) / static_cast<float>(full_width));
+            LOG_INFO(Lib_VrTracker,
+                     "Farpoint DLSS: eyes drawn {} wide of {} (screen percentage {}), {} camera "
+                     "offsets a cycle, texture bias {:.3f}",
+                     eye_width, full_width, percent.f, samples.i, bias);
+        } else {
+            LOG_INFO(Lib_VrTracker, "Farpoint DLSS: eyes drawn at the game's own size");
+        }
+        Common::g_upscale_lod_bias.store(bias, std::memory_order_relaxed);
+    }
+    ApplyOne(base, percent);
+    ApplyOne(base, samples);
 }
 
 // Ctrl+Shift+1 to 9 switch the first nine settings of the list between the wanted value and
@@ -1898,6 +1961,7 @@ static void Keys(u64 base) {
                      want ? "on" : "off");
         }
     }
+    Upscale(base);
     if (g_count == 0) {
         return;
     }
