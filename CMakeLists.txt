@@ -1179,6 +1179,7 @@ set(VIDEO_CORE src/video_core/amdgpu/cb_db_extent.h
                src/video_core/renderer_vulkan/vk_rasterizer.h
                src/video_core/renderer_vulkan/vk_farpoint_dlss.cpp
                src/video_core/renderer_vulkan/vk_farpoint_dlss.h
+               src/video_core/renderer_vulkan/farpoint_dlss_protocol.h
                src/video_core/renderer_vulkan/vk_resource_pool.cpp
                src/video_core/renderer_vulkan/vk_resource_pool.h
                src/video_core/renderer_vulkan/vk_runtime.cpp
@@ -1499,6 +1500,14 @@ install(TARGETS shadps4 BUNDLE DESTINATION .)
 else()
     enable_testing()
     add_subdirectory(tests)
+endif()
+
+if (WIN32)
+    # Farpoint DLAA: the DLSS helper process (see src/video_core/renderer_vulkan/vk_farpoint_dlss.h).
+    # Nothing from NVIDIA is built in: it calls DLSS through BetterVR_DLSS.dll at run time.
+    add_executable(farpoint_dlss_host tools/farpoint-dlss-host/farpoint_dlss_host.cpp)
+    target_include_directories(farpoint_dlss_host PRIVATE src)
+    target_link_libraries(farpoint_dlss_host PRIVATE Vulkan::Headers)
 endif()
 
 if(ENABLE_OPENXR)

@@ -4,6 +4,8 @@
 #pragma once
 
 #include <array>
+#include <atomic>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -16,27 +18,32 @@ namespace Vulkan {
 class Instance;
 class Scheduler;
 class Runtime;
+struct SubmitInfo;
 
-// Farpoint, DLAA (stage 2 of DLSS). Before each eye's tone mapper, that eye's half of the HDR
-// scene colour is replaced by NVIDIA DLAA's picture of it. DLAA is given the eye's colour, its
-// depth, and camera motion vectors made from the depth and the eye's ClipToPrevClip (UE4's View
-// buffer; see DlssProbe in vk_rasterizer.cpp). Every call into NVIDIA's SDK is in a separate
-// module, BetterVR_DLSS.dll (the BetterVR mod's NGX bridge), loaded from the emulator's folder
-// at run time: the emulator is built without anything from NVIDIA, and without that module (or
-// nvngx_dlss.dll, or an RTX card) there is simply no DLAA.
+// Farpoint, DLAA. Before each eye's tone mapper, that eye's half of the HDR scene colour is
+// replaced by NVIDIA DLAA's picture of it. DLAA is given the eye's colour, its depth, and camera
+// motion vectors made from the depth and the eye's ClipToPrevClip (UE4's View buffer; see
+// DlssProbe in vk_rasterizer.cpp).
+//
+// DLSS runs in a helper process, farpoint_dlss_host.exe, next to the emulator: NVIDIA's driver
+// cannot make a device with the extension DLSS needs in a process that has reserved the
+// console's address space, as this one has. The four images of each eye are made here with
+// memory that can be shared, handed to the helper once, and two timeline semaphores order the
+// work (see farpoint_dlss_protocol.h). The helper calls NVIDIA through BetterVR's bridge,
+// BetterVR_DLSS.dll; nothing from NVIDIA is built into the emulator.
 //
 // Modes (Ctrl+Shift+G steps through them; SHADPS4_FARPOINT_DLAA sets the first):
 //   0 off, the game's own picture;
 //   1 DLAA;
-//   2 the motion vectors shown: the picture tinted by them, to check them by eye.
+//   2 the motion vectors shown: the picture tinted by them, to check them by eye (no helper).
 namespace FarpointDlss {
 
 /// The mode now (see above). Set by the key.
 int Mode();
 void SetMode(int mode);
 
-/// Vulkan extensions NVIDIA's DLSS wants, to be enabled when the instance and the device are
-/// made. Empty when the bridge is not there.
+/// Vulkan extensions to enable for DLSS in the emulator's own instance and device: none, as
+/// DLSS has a device of its own in the helper.
 std::vector<std::string> InstanceExtensions();
 std::vector<std::string> DeviceExtensions();
 
@@ -61,32 +68,47 @@ public:
     /// Mode 0 this frame: said once, and the history is started anew when it comes back on.
     void Off();
 
+    /// Every submission of the emulator's queue: it waits for the helper's latest work.
+    void OnSubmit(SubmitInfo& info);
+
 private:
+    struct SharedImage {
+        vk::Image image;
+        vk::DeviceMemory memory;
+        vk::ImageView view;
+        vk::DeviceSize size{};
+        u64 handle{};          ///< Windows handle of the memory, in this process
+        bool external{};       ///< released to the helper, not yet taken back
+        bool initialized{};    ///< has had a layout
+    };
+    enum Kind : u32 { Color = 0, Depth = 1, Motion = 2, Output = 3, Kinds = 4 };
     struct EyeImages {
-        VideoCore::UniqueImage color;
-        VideoCore::UniqueImage motion;
-        VideoCore::UniqueImage depth;
-        VideoCore::UniqueImage output;
-        vk::UniqueImageView color_view;
-        vk::UniqueImageView motion_view;
-        vk::UniqueImageView depth_view;
-        vk::UniqueImageView output_view;
-        bool feature{};
+        std::array<SharedImage, Kinds> images;
         bool reset{true};
     };
+    struct Helper;
 
     void CreatePipeline();
-    void CreateImages(u32 width, u32 height);
-    bool StartDlss(vk::CommandBuffer cmdbuf, int eye);
+    bool CreateImages(u32 width, u32 height);
+    bool MakeShared(SharedImage& image, vk::Format format, vk::ImageUsageFlags usage, u32 width,
+                    u32 height, const char* name);
+    bool MakeSemaphores();
+    bool StartHelper();
+    void Take(vk::CommandBuffer cmdbuf, SharedImage& image, vk::ImageLayout layout,
+              vk::PipelineStageFlags2 stage, vk::AccessFlags2 access);
+    void Give(vk::CommandBuffer cmdbuf, SharedImage& image, vk::ImageLayout layout,
+              vk::PipelineStageFlags2 stage, vk::AccessFlags2 access);
     void Barrier(vk::CommandBuffer cmdbuf, vk::Image image, vk::ImageLayout from,
                  vk::ImageLayout to, vk::PipelineStageFlags2 src_stage,
                  vk::AccessFlags2 src_access, vk::PipelineStageFlags2 dst_stage,
-                 vk::AccessFlags2 dst_access);
+                 vk::AccessFlags2 dst_access, u32 src_family = VK_QUEUE_FAMILY_IGNORED,
+                 u32 dst_family = VK_QUEUE_FAMILY_IGNORED);
 
     const Instance& instance;
     Scheduler& scheduler;
     Runtime& runtime;
     vk::Device device;
+    u32 family{};
 
     vk::UniqueSampler sampler;
     vk::UniqueDescriptorSetLayout set_layout;
@@ -95,11 +117,17 @@ private:
 
     u32 width{};
     u32 height{};
+    bool images_failed{};
     std::array<EyeImages, 2> eyes;
-    std::vector<EyeImages> retired;
-    bool dlss_ready{};
-    bool dlss_failed{};
     int last_mode{};
+
+    vk::Semaphore to_helper;
+    vk::Semaphore from_helper;
+    u64 to_helper_handle{};
+    u64 from_helper_handle{};
+    u64 jobs{};
+    std::atomic<u64> wait_for{0}; ///< the latest job; every submission waits for it
+    std::unique_ptr<Helper> helper;
 };
 
 } // namespace FarpointDlss

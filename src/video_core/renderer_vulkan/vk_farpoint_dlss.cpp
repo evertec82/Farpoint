@@ -10,14 +10,20 @@
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <cstdlib>
 #include <filesystem>
+#include <mutex>
 #include <string_view>
+#include <thread>
 
 #include "common/assert.h"
 #include "common/logging/log.h"
 #include "common/path_util.h"
+#include "common/polyfill_thread.h"
+#include "common/thread.h"
 #include "video_core/host_shaders/farpoint_motion_comp.h"
+#include "video_core/renderer_vulkan/farpoint_dlss_protocol.h"
 #include "video_core/renderer_vulkan/vk_farpoint_dlss.h"
 #include "video_core/renderer_vulkan/vk_instance.h"
 #include "video_core/renderer_vulkan/vk_platform.h"
@@ -27,144 +33,9 @@
 
 namespace Vulkan::FarpointDlss {
 
+namespace Protocol = FarpointDlssProtocol;
+
 namespace {
-
-// The bridge's plain C interface (BetterVR's bvr_ngx_bridge.h, ABI 1): nothing from NVIDIA.
-constexpr int BridgeAbi = 1;
-constexpr u32 FlagDepthInverted = 2;
-constexpr u32 FlagHdr = 4;
-constexpr int QualityDlaa = 5;
-
-#pragma pack(push, 8)
-struct BridgeImage {
-    u64 view;
-    u64 image;
-    u32 format;
-    u32 aspect;
-    u32 width;
-    u32 height;
-};
-struct BridgeEval {
-    u32 struct_size;
-    u32 reset;
-    BridgeImage color;
-    BridgeImage depth;
-    BridgeImage motion;
-    BridgeImage output;
-    BridgeImage mask;
-    float jitter_x;
-    float jitter_y;
-    float mv_scale_x;
-    float mv_scale_y;
-    u32 render_width;
-    u32 render_height;
-    float sharpness;
-    u32 reserved;
-};
-#pragma pack(pop)
-
-using AbiVersionFn = int (*)();
-using RequiredExtensionsFn = int (*)(u32*, const char***, u32*, const char***);
-using InitFn = int (*)(void*, void*, void*, void*, void*, const wchar_t*);
-using CreateFeatureFn = int (*)(void*, void*, int, u32, u32, u32, u32, int, int, u32);
-using EvaluateFn = int (*)(void*, int, const BridgeEval*);
-using ReleaseFeatureFn = int (*)(int);
-using ShutdownFn = void (*)(void*);
-using LastErrorFn = const char* (*)();
-
-struct Bridge {
-    bool loaded{};
-    RequiredExtensionsFn required_extensions{};
-    InitFn init{};
-    CreateFeatureFn create_feature{};
-    EvaluateFn evaluate{};
-    ReleaseFeatureFn release_feature{};
-    ShutdownFn shutdown{};
-    LastErrorFn last_error{};
-
-    std::string Error() const {
-        const char* text = last_error != nullptr ? last_error() : nullptr;
-        return text != nullptr ? text : "";
-    }
-};
-
-constexpr const wchar_t* BridgeName = L"BetterVR_DLSS.dll";
-
-const Bridge& GetBridge() {
-    static const Bridge bridge = [] {
-        Bridge result;
-#ifdef _WIN32
-        HMODULE module = LoadLibraryW(BridgeName);
-        if (module == nullptr) {
-            LOG_INFO(Render_Vulkan,
-                     "Farpoint DLAA: BetterVR_DLSS.dll is not next to the emulator: no DLAA");
-            return result;
-        }
-        const auto get = [&](const char* name) {
-            return reinterpret_cast<void*>(GetProcAddress(module, name));
-        };
-        const auto abi = reinterpret_cast<AbiVersionFn>(get("BvrNgx_AbiVersion"));
-        result.required_extensions =
-            reinterpret_cast<RequiredExtensionsFn>(get("BvrNgx_RequiredExtensions"));
-        result.init = reinterpret_cast<InitFn>(get("BvrNgx_Init"));
-        result.create_feature = reinterpret_cast<CreateFeatureFn>(get("BvrNgx_CreateFeature"));
-        result.evaluate = reinterpret_cast<EvaluateFn>(get("BvrNgx_Evaluate"));
-        result.release_feature = reinterpret_cast<ReleaseFeatureFn>(get("BvrNgx_ReleaseFeature"));
-        result.shutdown = reinterpret_cast<ShutdownFn>(get("BvrNgx_Shutdown"));
-        result.last_error = reinterpret_cast<LastErrorFn>(get("BvrNgx_LastError"));
-        const bool complete = abi != nullptr && result.required_extensions != nullptr &&
-                              result.init != nullptr && result.create_feature != nullptr &&
-                              result.evaluate != nullptr && result.release_feature != nullptr &&
-                              result.shutdown != nullptr && result.last_error != nullptr;
-        if (!complete || abi() != BridgeAbi) {
-            LOG_ERROR(Render_Vulkan,
-                      "Farpoint DLAA: BetterVR_DLSS.dll is not the expected version (interface "
-                      "{}, wanted {}): no DLAA",
-                      complete ? abi() : -1, BridgeAbi);
-            return Bridge{};
-        }
-        result.loaded = true;
-        LOG_INFO(Render_Vulkan, "Farpoint DLAA: BetterVR_DLSS.dll loaded");
-#endif
-        return result;
-    }();
-    return bridge;
-}
-
-struct Extensions {
-    std::vector<std::string> instance;
-    std::vector<std::string> device;
-};
-
-const Extensions& GetExtensions() {
-    static const Extensions extensions = [] {
-        Extensions result;
-        const Bridge& bridge = GetBridge();
-        if (!bridge.loaded) {
-            return result;
-        }
-        u32 instance_count = 0;
-        u32 device_count = 0;
-        const char** instance_names = nullptr;
-        const char** device_names = nullptr;
-        if (bridge.required_extensions(&instance_count, &instance_names, &device_count,
-                                       &device_names) != 1) {
-            LOG_ERROR(Render_Vulkan, "Farpoint DLAA: the extensions DLSS needs are unknown: {}",
-                      bridge.Error());
-            return result;
-        }
-        for (u32 i = 0; i < instance_count && instance_names != nullptr; ++i) {
-            result.instance.emplace_back(instance_names[i]);
-        }
-        for (u32 i = 0; i < device_count && device_names != nullptr; ++i) {
-            result.device.emplace_back(device_names[i]);
-        }
-        LOG_INFO(Render_Vulkan, "Farpoint DLAA: DLSS asks for {} instance and {} device extensions",
-                 result.instance.size(), result.device.size());
-        return result;
-    }();
-    return extensions;
-}
 
 std::atomic<int> g_mode{-1};
 
@@ -175,6 +46,32 @@ struct Push {
     s32 mode;
 };
 static_assert(sizeof(Push) == 84);
+
+#ifdef _WIN32
+// Vulkan's Windows handle structures (vulkan_win32.h is not part of this build's Vulkan headers'
+// configuration here).
+struct MemoryGetWin32HandleInfo {
+    VkStructureType sType;
+    const void* pNext;
+    VkDeviceMemory memory;
+    VkExternalMemoryHandleTypeFlagBits handleType;
+};
+struct SemaphoreGetWin32HandleInfo {
+    VkStructureType sType;
+    const void* pNext;
+    VkSemaphore semaphore;
+    VkExternalSemaphoreHandleTypeFlagBits handleType;
+};
+using GetMemoryWin32HandleFn = VkResult(VKAPI_PTR*)(VkDevice, const MemoryGetWin32HandleInfo*,
+                                                    HANDLE*);
+using GetSemaphoreWin32HandleFn = VkResult(VKAPI_PTR*)(VkDevice,
+                                                       const SemaphoreGetWin32HandleInfo*,
+                                                       HANDLE*);
+#endif
+
+constexpr vk::Format Formats[] = {vk::Format::eR16G16B16A16Sfloat, vk::Format::eR32Sfloat,
+                                  vk::Format::eR16G16Sfloat, vk::Format::eR16G16B16A16Sfloat};
+constexpr const char* Names[] = {"colour", "depth", "motion", "output"};
 
 } // namespace
 
@@ -195,21 +92,62 @@ void SetMode(int mode) {
 }
 
 std::vector<std::string> InstanceExtensions() {
-    return GetExtensions().instance;
+    return {};
 }
 
 std::vector<std::string> DeviceExtensions() {
-    return GetExtensions().device;
+    return {};
 }
+
+// --- the helper process ------------------------------------------------------------------------
+
+struct Pass::Helper {
+    enum class State { Starting, Ready, Failed };
+    std::atomic<State> state{State::Starting};
+#ifdef _WIN32
+    HANDLE process{};
+    HANDLE pipe{INVALID_HANDLE_VALUE};
+#endif
+    std::atomic<u64> sent{0};            ///< the latest job handed to the helper
+    std::atomic<s64> sent_at{0};         ///< when (steady clock, ms)
+    std::mutex fail_mutex;
+    std::jthread thread;
+
+    ~Helper() {
+        if (thread.joinable()) {
+            thread.request_stop();
+            thread.join();
+        }
+#ifdef _WIN32
+        // (Without its pipe the helper ends by itself.)
+        if (pipe != INVALID_HANDLE_VALUE) {
+            CloseHandle(pipe);
+        }
+        if (process != nullptr) {
+            CloseHandle(process);
+        }
+#endif
+    }
+};
+
+namespace {
+
+s64 NowMs() {
+    return std::chrono::duration_cast<std::chrono::milliseconds>(
+               std::chrono::steady_clock::now().time_since_epoch())
+        .count();
+}
+
+} // namespace
 
 Pass::Pass(const Instance& instance_, Scheduler& scheduler_, Runtime& runtime_)
     : instance{instance_}, scheduler{scheduler_}, runtime{runtime_},
-      device{instance_.GetDevice()} {
+      device{instance_.GetDevice()}, family{instance_.GetGraphicsQueueFamilyIndex()} {
     CreatePipeline();
 }
 
-// (DLSS is not shut down: this goes with the device at the end, when nothing that is still
-// queued may be waited for safely from here.)
+// (Images and semaphores go with the device at the end; nothing still queued may be waited for
+// safely from here. The helper ends when its pipe is closed.)
 Pass::~Pass() = default;
 
 void Pass::CreatePipeline() {
@@ -281,64 +219,352 @@ void Pass::CreatePipeline() {
     device.destroyShaderModule(module);
 }
 
-void Pass::CreateImages(u32 new_width, u32 new_height) {
-    // Images of another size may still be in use by work queued for the GPU: they are kept
-    // (an eye's size changes only with the launcher's setting, so this is at most once).
-    if (width != 0) {
-        for (EyeImages& e : eyes) {
-            retired.push_back(std::move(e));
+bool Pass::MakeShared(SharedImage& image, vk::Format format, vk::ImageUsageFlags usage,
+                      u32 new_width, u32 new_height, const char* name) {
+#ifdef _WIN32
+    const vk::ExternalMemoryImageCreateInfo external{
+        .handleTypes = vk::ExternalMemoryHandleTypeFlagBits::eOpaqueWin32,
+    };
+    const auto [image_result, created] = device.createImage(vk::ImageCreateInfo{
+        .pNext = &external,
+        .imageType = vk::ImageType::e2D,
+        .format = format,
+        .extent{.width = new_width, .height = new_height, .depth = 1},
+        .mipLevels = 1,
+        .arrayLayers = 1,
+        .samples = vk::SampleCountFlagBits::e1,
+        .tiling = vk::ImageTiling::eOptimal,
+        .usage = usage,
+        .sharingMode = vk::SharingMode::eExclusive,
+        .initialLayout = vk::ImageLayout::eUndefined,
+    });
+    if (image_result != vk::Result::eSuccess) {
+        LOG_ERROR(Render_Vulkan, "Farpoint DLAA: the {} image could not be made: {}", name,
+                  vk::to_string(image_result));
+        return false;
+    }
+    image.image = created;
+    const vk::MemoryRequirements needs = device.getImageMemoryRequirements(created);
+    const vk::PhysicalDeviceMemoryProperties properties =
+        instance.GetPhysicalDevice().getMemoryProperties();
+    u32 type = properties.memoryTypeCount;
+    for (u32 i = 0; i < properties.memoryTypeCount; ++i) {
+        if ((needs.memoryTypeBits & (1u << i)) != 0 &&
+            (properties.memoryTypes[i].propertyFlags & vk::MemoryPropertyFlagBits::eDeviceLocal)) {
+            type = i;
+            break;
         }
     }
-    for (int eye = 0; eye < 2; ++eye) {
-        EyeImages& e = eyes[eye];
-        e.feature = false;
+    const vk::MemoryDedicatedAllocateInfo dedicated{.image = created};
+    const vk::ExportMemoryAllocateInfo exported{
+        .pNext = &dedicated,
+        .handleTypes = vk::ExternalMemoryHandleTypeFlagBits::eOpaqueWin32,
+    };
+    const auto [memory_result, memory] =
+        type < properties.memoryTypeCount
+            ? device.allocateMemory(vk::MemoryAllocateInfo{
+                  .pNext = &exported,
+                  .allocationSize = needs.size,
+                  .memoryTypeIndex = type,
+              })
+            : vk::ResultValue<vk::DeviceMemory>{vk::Result::eErrorFeatureNotPresent, {}};
+    if (memory_result != vk::Result::eSuccess ||
+        device.bindImageMemory(created, memory, 0) != vk::Result::eSuccess) {
+        LOG_ERROR(Render_Vulkan, "Farpoint DLAA: no shareable memory for the {} image: {}", name,
+                  vk::to_string(memory_result));
+        return false;
+    }
+    image.memory = memory;
+    image.size = needs.size;
+    SetObjectName(device, created, "Farpoint DLAA {}", name);
+    const auto [view_result, view] = device.createImageView(vk::ImageViewCreateInfo{
+        .image = created,
+        .viewType = vk::ImageViewType::e2D,
+        .format = format,
+        .subresourceRange{
+            .aspectMask = vk::ImageAspectFlagBits::eColor,
+            .levelCount = 1,
+            .layerCount = 1,
+        },
+    });
+    if (view_result != vk::Result::eSuccess) {
+        return false;
+    }
+    image.view = view;
+    const auto get_handle = reinterpret_cast<GetMemoryWin32HandleFn>(
+        VULKAN_HPP_DEFAULT_DISPATCHER.vkGetDeviceProcAddr(static_cast<VkDevice>(device),
+                                                          "vkGetMemoryWin32HandleKHR"));
+    const MemoryGetWin32HandleInfo handle_info{
+        .sType = VK_STRUCTURE_TYPE_MEMORY_GET_WIN32_HANDLE_INFO_KHR,
+        .pNext = nullptr,
+        .memory = static_cast<VkDeviceMemory>(memory),
+        .handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_WIN32_BIT,
+    };
+    HANDLE handle{};
+    if (get_handle == nullptr ||
+        get_handle(static_cast<VkDevice>(device), &handle_info, &handle) != VK_SUCCESS) {
+        LOG_ERROR(Render_Vulkan, "Farpoint DLAA: the {} image's memory cannot be shared", name);
+        return false;
+    }
+    image.handle = reinterpret_cast<u64>(handle);
+    image.external = false;
+    image.initialized = false;
+    return true;
+#else
+    (void)image;
+    (void)format;
+    (void)usage;
+    (void)new_width;
+    (void)new_height;
+    (void)name;
+    return false;
+#endif
+}
+
+bool Pass::CreateImages(u32 new_width, u32 new_height) {
+    if (images_failed) {
+        return false;
+    }
+    if (width != 0) {
+        // (Images of another size may still be in use by queued work, and the helper has these:
+        // DLAA does not follow a change of the eyes' size.)
+        LOG_ERROR(Render_Vulkan, "Farpoint DLAA: the eyes changed size ({}x{} -> {}x{}): off",
+                  width, height, new_width, new_height);
+        images_failed = true;
+        return false;
+    }
+    const vk::ImageUsageFlags storage =
+        vk::ImageUsageFlagBits::eStorage | vk::ImageUsageFlagBits::eSampled;
+    // (The helper makes the same images to take these over: farpoint_dlss_protocol.h.)
+    const vk::ImageUsageFlags usages[Kinds] = {
+        storage | vk::ImageUsageFlagBits::eTransferSrc | vk::ImageUsageFlagBits::eTransferDst,
+        storage,
+        storage,
+        storage | vk::ImageUsageFlagBits::eTransferSrc,
+    };
+    for (EyeImages& e : eyes) {
+        for (u32 kind = 0; kind < Kinds; ++kind) {
+            if (!MakeShared(e.images[kind], Formats[kind], usages[kind], new_width, new_height,
+                            Names[kind])) {
+                images_failed = true;
+                return false;
+            }
+        }
         e.reset = true;
-        const auto make = [&](VideoCore::UniqueImage& image, vk::UniqueImageView& view,
-                              vk::Format format, vk::ImageUsageFlags usage, const char* name) {
-            view.reset();
-            image = VideoCore::UniqueImage(device, instance.GetAllocator());
-            image.Create(vk::ImageCreateInfo{
-                .imageType = vk::ImageType::e2D,
-                .format = format,
-                .extent{.width = new_width, .height = new_height, .depth = 1},
-                .mipLevels = 1,
-                .arrayLayers = 1,
-                .samples = vk::SampleCountFlagBits::e1,
-                .usage = usage,
-                .initialLayout = vk::ImageLayout::eUndefined,
-            });
-            SetObjectName(device, static_cast<vk::Image>(image), "Farpoint DLAA {} #{}", name,
-                          eye);
-            view = Check<"Farpoint DLAA image view">(device.createImageViewUnique({
-                .image = image,
-                .viewType = vk::ImageViewType::e2D,
-                .format = format,
-                .subresourceRange{
-                    .aspectMask = vk::ImageAspectFlagBits::eColor,
-                    .levelCount = 1,
-                    .layerCount = 1,
-                },
-            }));
-        };
-        const auto storage = vk::ImageUsageFlagBits::eStorage | vk::ImageUsageFlagBits::eSampled;
-        make(e.color, e.color_view, vk::Format::eR16G16B16A16Sfloat,
-             storage | vk::ImageUsageFlagBits::eTransferDst |
-                 vk::ImageUsageFlagBits::eTransferSrc,
-             "colour");
-        make(e.motion, e.motion_view, vk::Format::eR16G16Sfloat, storage, "motion");
-        make(e.depth, e.depth_view, vk::Format::eR32Sfloat, storage, "depth");
-        make(e.output, e.output_view, vk::Format::eR16G16B16A16Sfloat,
-             storage | vk::ImageUsageFlagBits::eTransferSrc, "output");
     }
     width = new_width;
     height = new_height;
     LOG_INFO(Render_Vulkan, "Farpoint DLAA: images for eyes of {}x{} made", width, height);
+    return true;
+}
+
+bool Pass::MakeSemaphores() {
+#ifdef _WIN32
+    if (to_helper) {
+        return true;
+    }
+    const auto get_handle = reinterpret_cast<GetSemaphoreWin32HandleFn>(
+        VULKAN_HPP_DEFAULT_DISPATCHER.vkGetDeviceProcAddr(static_cast<VkDevice>(device),
+                                                          "vkGetSemaphoreWin32HandleKHR"));
+    const auto make = [&](vk::Semaphore& semaphore, u64& handle_out) {
+        const vk::SemaphoreTypeCreateInfo type{
+            .semaphoreType = vk::SemaphoreType::eTimeline,
+            .initialValue = 0,
+        };
+        const vk::ExportSemaphoreCreateInfo exported{
+            .pNext = &type,
+            .handleTypes = vk::ExternalSemaphoreHandleTypeFlagBits::eOpaqueWin32,
+        };
+        const auto [result, created] = device.createSemaphore({.pNext = &exported});
+        if (result != vk::Result::eSuccess) {
+            return false;
+        }
+        semaphore = created;
+        const SemaphoreGetWin32HandleInfo info{
+            .sType = VK_STRUCTURE_TYPE_SEMAPHORE_GET_WIN32_HANDLE_INFO_KHR,
+            .pNext = nullptr,
+            .semaphore = static_cast<VkSemaphore>(created),
+            .handleType = VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_OPAQUE_WIN32_BIT,
+        };
+        HANDLE handle{};
+        if (get_handle == nullptr ||
+            get_handle(static_cast<VkDevice>(device), &info, &handle) != VK_SUCCESS) {
+            return false;
+        }
+        handle_out = reinterpret_cast<u64>(handle);
+        return true;
+    };
+    if (!make(to_helper, to_helper_handle) || !make(from_helper, from_helper_handle)) {
+        LOG_ERROR(Render_Vulkan, "Farpoint DLAA: the semaphores for the helper cannot be made");
+        return false;
+    }
+    return true;
+#else
+    return false;
+#endif
+}
+
+bool Pass::StartHelper() {
+#ifdef _WIN32
+    if (!MakeSemaphores()) {
+        return false;
+    }
+    helper = std::make_unique<Helper>();
+    Helper* const h = helper.get();
+    Protocol::Hello hello{};
+    hello.magic = Protocol::Magic;
+    hello.version = Protocol::Version;
+    hello.type = Protocol::Type::Hello;
+    hello.width = width;
+    hello.height = height;
+    const auto ids = instance.GetPhysicalDevice()
+                         .getProperties2<vk::PhysicalDeviceProperties2,
+                                         vk::PhysicalDeviceIDProperties>();
+    const auto& id = ids.get<vk::PhysicalDeviceIDProperties>();
+    std::copy(id.deviceLUID.begin(), id.deviceLUID.end(), hello.adapter_luid);
+    hello.quality = 5; // DLAA
+    hello.preset = 0;
+    std::array<u64, 2 * Protocol::ImagesPerEye> handles{};
+    for (u32 eye = 0; eye < 2; ++eye) {
+        for (u32 kind = 0; kind < Kinds; ++kind) {
+            handles[eye * Kinds + kind] = eyes[eye].images[kind].handle;
+            hello.image_sizes[eye * Kinds + kind] = eyes[eye].images[kind].size;
+        }
+    }
+    const u64 semaphores[2] = {to_helper_handle, from_helper_handle};
+    const vk::Device dev = device;
+    const vk::Semaphore done = from_helper;
+
+    h->thread = std::jthread([h, hello, handles, semaphores, dev, done](std::stop_token stop) {
+        Common::SetCurrentThreadName("shadPS4:FarpointDlssHelper");
+        const auto fail = [&](const std::string& why) {
+            std::scoped_lock lock{h->fail_mutex};
+            if (h->state.load() == Helper::State::Failed) {
+                return;
+            }
+            h->state.store(Helper::State::Failed);
+            LOG_ERROR(Render_Vulkan, "Farpoint DLAA: the helper is not usable: {}", why);
+            if (h->process != nullptr) {
+                TerminateProcess(h->process, 1);
+            }
+            // Whatever the emulator's queue is waiting for from it is let go.
+            const u64 sent = h->sent.load();
+            const auto [result, reached] = dev.getSemaphoreCounterValue(done);
+            if (result == vk::Result::eSuccess && sent > reached) {
+                (void)dev.signalSemaphore(vk::SemaphoreSignalInfo{.semaphore = done, .value = sent});
+            }
+        };
+
+        // Started next to the emulator, with its log in the emulator's log folder.
+        wchar_t module_path[MAX_PATH]{};
+        GetModuleFileNameW(nullptr, module_path, MAX_PATH);
+        const std::filesystem::path folder = std::filesystem::path{module_path}.parent_path();
+        const std::filesystem::path program = folder / L"farpoint_dlss_host.exe";
+        const std::filesystem::path log_file =
+            Common::FS::GetUserPath(Common::FS::PathType::LogDir) / "farpoint_dlss_host.log";
+        const std::wstring pid = std::to_wstring(GetCurrentProcessId());
+        std::wstring command = L"\"" + program.wstring() + L"\" " + pid + L" \"" +
+                               log_file.wstring() + L"\"";
+        STARTUPINFOW startup{.cb = sizeof(STARTUPINFOW)};
+        PROCESS_INFORMATION info{};
+        if (!CreateProcessW(nullptr, command.data(), nullptr, nullptr, FALSE, CREATE_NO_WINDOW,
+                            nullptr, folder.wstring().c_str(), &startup, &info)) {
+            return fail(fmt::format("farpoint_dlss_host.exe could not be started (error {})",
+                                    GetLastError()));
+        }
+        CloseHandle(info.hThread);
+        h->process = info.hProcess;
+        LOG_INFO(Render_Vulkan, "Farpoint DLAA: helper started (process {})", info.dwProcessId);
+
+        const std::wstring pipe_name = std::wstring{Protocol::PipePrefix} + pid;
+        const auto give_up = std::chrono::steady_clock::now() + std::chrono::seconds{10};
+        while (h->pipe == INVALID_HANDLE_VALUE) {
+            if (stop.stop_requested()) {
+                return;
+            }
+            if (WaitForSingleObject(h->process, 0) == WAIT_OBJECT_0) {
+                return fail("it ended before it was ready (see farpoint_dlss_host.log)");
+            }
+            if (std::chrono::steady_clock::now() > give_up) {
+                return fail("it did not open its pipe within 10 s");
+            }
+            if (WaitNamedPipeW(pipe_name.c_str(), 200)) {
+                h->pipe = CreateFileW(pipe_name.c_str(), GENERIC_READ | GENERIC_WRITE, 0, nullptr,
+                                      OPEN_EXISTING, 0, nullptr);
+            } else {
+                Sleep(50);
+            }
+        }
+
+        Protocol::Hello message = hello;
+        const auto share = [&](u64 handle) -> u64 {
+            HANDLE theirs{};
+            if (!DuplicateHandle(GetCurrentProcess(), reinterpret_cast<HANDLE>(handle),
+                                 h->process, &theirs, 0, FALSE, DUPLICATE_SAME_ACCESS)) {
+                return 0;
+            }
+            return reinterpret_cast<u64>(theirs);
+        };
+        for (size_t i = 0; i < handles.size(); ++i) {
+            message.images[i] = share(handles[i]);
+        }
+        message.to_helper = share(semaphores[0]);
+        message.from_helper = share(semaphores[1]);
+        DWORD written = 0;
+        if (!WriteFile(h->pipe, &message, sizeof(message), &written, nullptr) ||
+            written != sizeof(message)) {
+            return fail("it could not be told what to do");
+        }
+        Protocol::Ready ready{};
+        DWORD read = 0;
+        u8* bytes = reinterpret_cast<u8*>(&ready);
+        DWORD remaining = sizeof(ready);
+        while (remaining > 0) {
+            if (!ReadFile(h->pipe, bytes, remaining, &read, nullptr) || read == 0) {
+                return fail("it ended while starting (see farpoint_dlss_host.log)");
+            }
+            bytes += read;
+            remaining -= read;
+        }
+        ready.text[sizeof(ready.text) - 1] = 0;
+        if (ready.magic != Protocol::Magic || ready.type != Protocol::Type::Ready || !ready.ok) {
+            return fail(ready.text);
+        }
+        LOG_INFO(Render_Vulkan, "Farpoint DLAA: helper ready: {}", ready.text);
+        h->state.store(Helper::State::Ready);
+
+        // From now on: does it live, and does it keep up?
+        while (!stop.stop_requested() && h->state.load() == Helper::State::Ready) {
+            Sleep(50);
+            if (WaitForSingleObject(h->process, 0) == WAIT_OBJECT_0) {
+                DWORD code = 0;
+                GetExitCodeProcess(h->process, &code);
+                return fail(fmt::format("it ended (code {}; see farpoint_dlss_host.log)", code));
+            }
+            const u64 sent = h->sent.load();
+            const auto [result, reached] = dev.getSemaphoreCounterValue(done);
+            if (result == vk::Result::eSuccess && reached < sent &&
+                NowMs() - h->sent_at.load() > 2000) {
+                return fail(fmt::format("job {} not done after 2 s (done: {})", sent, reached));
+            }
+        }
+    });
+    return true;
+#else
+    return false;
+#endif
+}
+
+void Pass::OnSubmit(SubmitInfo& info) {
+    if (const u64 job = wait_for.load(std::memory_order_acquire); job != 0 && from_helper) {
+        info.AddWait(from_helper, job);
+    }
 }
 
 void Pass::Barrier(vk::CommandBuffer cmdbuf, vk::Image image, vk::ImageLayout from,
                    vk::ImageLayout to, vk::PipelineStageFlags2 src_stage,
                    vk::AccessFlags2 src_access, vk::PipelineStageFlags2 dst_stage,
-                   vk::AccessFlags2 dst_access) {
+                   vk::AccessFlags2 dst_access, u32 src_family, u32 dst_family) {
     const vk::ImageMemoryBarrier2 barrier{
         .srcStageMask = src_stage,
         .srcAccessMask = src_access,
@@ -346,8 +572,8 @@ void Pass::Barrier(vk::CommandBuffer cmdbuf, vk::Image image, vk::ImageLayout fr
         .dstAccessMask = dst_access,
         .oldLayout = from,
         .newLayout = to,
-        .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
-        .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+        .srcQueueFamilyIndex = src_family,
+        .dstQueueFamilyIndex = dst_family,
         .image = image,
         .subresourceRange{
             .aspectMask = vk::ImageAspectFlagBits::eColor,
@@ -361,49 +587,32 @@ void Pass::Barrier(vk::CommandBuffer cmdbuf, vk::Image image, vk::ImageLayout fr
     });
 }
 
-bool Pass::StartDlss(vk::CommandBuffer cmdbuf, int eye) {
-    if (dlss_failed) {
-        return false;
+/// The image for use here, in `layout`: taken back from the helper if it has it. (Its
+/// contents are not kept unless it comes from the helper.)
+void Pass::Take(vk::CommandBuffer cmdbuf, SharedImage& image, vk::ImageLayout layout,
+                vk::PipelineStageFlags2 stage, vk::AccessFlags2 access) {
+    if (image.external) {
+        Barrier(cmdbuf, image.image, vk::ImageLayout::eGeneral, layout,
+                vk::PipelineStageFlagBits2::eNone, vk::AccessFlagBits2::eNone, stage, access,
+                VK_QUEUE_FAMILY_EXTERNAL, family);
+        image.external = false;
+    } else {
+        Barrier(cmdbuf, image.image, vk::ImageLayout::eUndefined, layout,
+                vk::PipelineStageFlagBits2::eAllCommands,
+                vk::AccessFlagBits2::eMemoryRead | vk::AccessFlagBits2::eMemoryWrite, stage,
+                access);
     }
-    const Bridge& bridge = GetBridge();
-    if (!bridge.loaded) {
-        LOG_WARNING(Render_Vulkan, "Farpoint DLAA: no BetterVR_DLSS.dll, so no DLAA");
-        dlss_failed = true;
-        return false;
-    }
-    if (!dlss_ready) {
-        const std::wstring data_path =
-            Common::FS::GetUserPath(Common::FS::PathType::LogDir).wstring();
-        const auto get_instance_proc = VULKAN_HPP_DEFAULT_DISPATCHER.vkGetInstanceProcAddr;
-        const auto get_device_proc = VULKAN_HPP_DEFAULT_DISPATCHER.vkGetDeviceProcAddr;
-        if (bridge.init(static_cast<VkInstance>(instance.GetInstance()),
-                        static_cast<VkPhysicalDevice>(instance.GetPhysicalDevice()),
-                        static_cast<VkDevice>(device), reinterpret_cast<void*>(get_instance_proc),
-                        reinterpret_cast<void*>(get_device_proc), data_path.c_str()) != 1) {
-            LOG_ERROR(Render_Vulkan, "Farpoint DLAA: DLSS could not be started: {}",
-                      bridge.Error());
-            dlss_failed = true;
-            return false;
-        }
-        dlss_ready = true;
-        LOG_INFO(Render_Vulkan, "Farpoint DLAA: DLSS started");
-    }
-    EyeImages& e = eyes[eye];
-    if (!e.feature) {
-        if (bridge.create_feature(static_cast<VkDevice>(device),
-                                  static_cast<VkCommandBuffer>(cmdbuf), eye, width, height, width,
-                                  height, QualityDlaa, 0, FlagHdr | FlagDepthInverted) != 1) {
-            LOG_ERROR(Render_Vulkan, "Farpoint DLAA: DLAA for the {} eye could not be made: {}",
-                      eye == 0 ? "left" : "right", bridge.Error());
-            dlss_failed = true;
-            return false;
-        }
-        e.feature = true;
-        e.reset = true;
-        LOG_INFO(Render_Vulkan, "Farpoint DLAA: DLAA for the {} eye made ({}x{})",
-                 eye == 0 ? "left" : "right", width, height);
-    }
-    return true;
+    image.initialized = true;
+}
+
+/// The image to the helper, in the General layout, after what was done to it in `layout`.
+void Pass::Give(vk::CommandBuffer cmdbuf, SharedImage& image, vk::ImageLayout layout,
+                vk::PipelineStageFlags2 stage, vk::AccessFlags2 access) {
+    Barrier(cmdbuf, image.image, image.initialized ? layout : vk::ImageLayout::eUndefined,
+            vk::ImageLayout::eGeneral, stage, access, vk::PipelineStageFlagBits2::eNone,
+            vk::AccessFlagBits2::eNone, family, VK_QUEUE_FAMILY_EXTERNAL);
+    image.external = true;
+    image.initialized = true;
 }
 
 void Pass::Off() {
@@ -415,7 +624,7 @@ void Pass::Off() {
 
 bool Pass::Apply(int eye, u32 eye_width, u32 eye_height, VideoCore::Image& scene,
                  VideoCore::Image& depth, vk::ImageView depth_view, const Camera& camera) {
-    int mode = Mode();
+    const int mode = Mode();
     if (mode != last_mode) {
         LOG_INFO(Render_Vulkan, "Farpoint DLAA: mode {} ({})", mode,
                  mode == 0 ? "off" : mode == 1 ? "DLAA" : "motion vectors shown");
@@ -425,9 +634,6 @@ bool Pass::Apply(int eye, u32 eye_width, u32 eye_height, VideoCore::Image& scene
         }
     }
     if (mode == 0 || eye < 0 || eye > 1) {
-        return false;
-    }
-    if (mode == 1 && (dlss_failed || !instance.HasFarpointDlssExtensions())) {
         return false;
     }
     if (scene.info.pixel_format != vk::Format::eR16G16B16A16Sfloat ||
@@ -444,8 +650,21 @@ bool Pass::Apply(int eye, u32 eye_width, u32 eye_height, VideoCore::Image& scene
         }
         return false;
     }
-    if (eye_width != width || eye_height != height) {
-        CreateImages(eye_width, eye_height);
+    if ((eye_width != width || eye_height != height) && !CreateImages(eye_width, eye_height)) {
+        return false;
+    }
+    if (mode == 1) {
+        if (!helper && !StartHelper()) {
+            static bool said = false;
+            if (!said) {
+                said = true;
+                LOG_ERROR(Render_Vulkan, "Farpoint DLAA: the helper could not be started");
+            }
+            return false;
+        }
+        if (!helper || helper->state.load() != Helper::State::Ready) {
+            return false;
+        }
     }
 
     scheduler.EndRendering();
@@ -456,8 +675,12 @@ bool Pass::Apply(int eye, u32 eye_width, u32 eye_height, VideoCore::Image& scene
                     vk::AccessFlagBits2::eShaderRead);
     runtime.FlushBarriers();
 
-    const vk::CommandBuffer cmdbuf = scheduler.CommandBuffer();
+    vk::CommandBuffer cmdbuf = scheduler.CommandBuffer();
     EyeImages& e = eyes[eye];
+    SharedImage& color = e.images[Color];
+    SharedImage& motion = e.images[Motion];
+    SharedImage& depth_copy = e.images[Depth];
+    SharedImage& output = e.images[Output];
     const s32 origin = static_cast<s32>(eye_width) * eye;
     const vk::ImageSubresourceLayers color_layer{
         .aspectMask = vk::ImageAspectFlagBits::eColor,
@@ -465,13 +688,12 @@ bool Pass::Apply(int eye, u32 eye_width, u32 eye_height, VideoCore::Image& scene
     };
     constexpr auto Transfer = vk::PipelineStageFlagBits2::eTransfer;
     constexpr auto Compute = vk::PipelineStageFlagBits2::eComputeShader;
-    constexpr auto All = vk::PipelineStageFlagBits2::eAllCommands;
+    constexpr auto ShaderRw = vk::AccessFlagBits2::eShaderRead | vk::AccessFlagBits2::eShaderWrite;
 
-    // The eye's colour, on its own.
-    Barrier(cmdbuf, e.color, vk::ImageLayout::eUndefined, vk::ImageLayout::eTransferDstOptimal,
-            All, vk::AccessFlagBits2::eMemoryRead | vk::AccessFlagBits2::eMemoryWrite, Transfer,
-            vk::AccessFlagBits2::eTransferWrite);
-    cmdbuf.copyImage(scene.GetImage(), vk::ImageLayout::eTransferSrcOptimal, e.color,
+    // The eye's colour, on its own; then motion vectors and depth (and, in mode 2, the tint).
+    Take(cmdbuf, color, vk::ImageLayout::eTransferDstOptimal, Transfer,
+         vk::AccessFlagBits2::eTransferWrite);
+    cmdbuf.copyImage(scene.GetImage(), vk::ImageLayout::eTransferSrcOptimal, color.image,
                      vk::ImageLayout::eTransferDstOptimal,
                      vk::ImageCopy{
                          .srcSubresource = color_layer,
@@ -479,32 +701,21 @@ bool Pass::Apply(int eye, u32 eye_width, u32 eye_height, VideoCore::Image& scene
                          .dstSubresource = color_layer,
                          .extent = {eye_width, eye_height, 1},
                      });
-    Barrier(cmdbuf, e.color, vk::ImageLayout::eTransferDstOptimal, vk::ImageLayout::eGeneral,
-            Transfer, vk::AccessFlagBits2::eTransferWrite, Compute,
-            vk::AccessFlagBits2::eShaderRead | vk::AccessFlagBits2::eShaderWrite);
-    Barrier(cmdbuf, e.motion, vk::ImageLayout::eUndefined, vk::ImageLayout::eGeneral, All,
-            vk::AccessFlagBits2::eMemoryRead, Compute, vk::AccessFlagBits2::eShaderWrite);
-    Barrier(cmdbuf, e.depth, vk::ImageLayout::eUndefined, vk::ImageLayout::eGeneral, All,
-            vk::AccessFlagBits2::eMemoryRead, Compute, vk::AccessFlagBits2::eShaderWrite);
+    Barrier(cmdbuf, color.image, vk::ImageLayout::eTransferDstOptimal, vk::ImageLayout::eGeneral,
+            Transfer, vk::AccessFlagBits2::eTransferWrite, Compute, ShaderRw);
+    Take(cmdbuf, motion, vk::ImageLayout::eGeneral, Compute, vk::AccessFlagBits2::eShaderWrite);
+    Take(cmdbuf, depth_copy, vk::ImageLayout::eGeneral, Compute,
+         vk::AccessFlagBits2::eShaderWrite);
 
-    // Motion vectors and depth (and, in mode 2, the tint).
     const std::array image_infos{
         vk::DescriptorImageInfo{
             .imageView = depth_view,
             .imageLayout = vk::ImageLayout::eDepthStencilReadOnlyOptimal,
         },
-        vk::DescriptorImageInfo{
-            .imageView = e.motion_view.get(),
-            .imageLayout = vk::ImageLayout::eGeneral,
-        },
-        vk::DescriptorImageInfo{
-            .imageView = e.depth_view.get(),
-            .imageLayout = vk::ImageLayout::eGeneral,
-        },
-        vk::DescriptorImageInfo{
-            .imageView = e.color_view.get(),
-            .imageLayout = vk::ImageLayout::eGeneral,
-        },
+        vk::DescriptorImageInfo{.imageView = motion.view, .imageLayout = vk::ImageLayout::eGeneral},
+        vk::DescriptorImageInfo{.imageView = depth_copy.view,
+                                .imageLayout = vk::ImageLayout::eGeneral},
+        vk::DescriptorImageInfo{.imageView = color.view, .imageLayout = vk::ImageLayout::eGeneral},
     };
     const std::array writes{
         vk::WriteDescriptorSet{
@@ -546,89 +757,85 @@ bool Pass::Apply(int eye, u32 eye_width, u32 eye_height, VideoCore::Image& scene
                          sizeof(Push), &push);
     cmdbuf.dispatch((eye_width + 7) / 8, (eye_height + 7) / 8, 1);
 
-    vk::Image result = e.color;
-    bool have_result = mode == 2;
-    if (mode == 1 && StartDlss(cmdbuf, eye)) {
-        // NGX reads its inputs as shader resources and writes its output as a storage image.
-        const auto written = vk::AccessFlagBits2::eShaderWrite;
-        const auto read = vk::AccessFlagBits2::eShaderRead;
-        Barrier(cmdbuf, e.motion, vk::ImageLayout::eGeneral,
-                vk::ImageLayout::eShaderReadOnlyOptimal, Compute, written, All, read);
-        Barrier(cmdbuf, e.depth, vk::ImageLayout::eGeneral,
-                vk::ImageLayout::eShaderReadOnlyOptimal, Compute, written, All, read);
-        Barrier(cmdbuf, e.color, vk::ImageLayout::eGeneral,
-                vk::ImageLayout::eShaderReadOnlyOptimal, Compute, written | read, All, read);
-        Barrier(cmdbuf, e.output, vk::ImageLayout::eUndefined, vk::ImageLayout::eGeneral, All,
-                vk::AccessFlagBits2::eMemoryRead, All, written);
-        const auto describe = [](vk::ImageView view, vk::Image image, vk::Format format,
-                                 u32 w, u32 h) {
-            return BridgeImage{
-                .view = reinterpret_cast<u64>(static_cast<VkImageView>(view)),
-                .image = reinterpret_cast<u64>(static_cast<VkImage>(image)),
-                .format = static_cast<u32>(format),
-                .aspect = static_cast<u32>(VK_IMAGE_ASPECT_COLOR_BIT),
-                .width = w,
-                .height = h,
-            };
-        };
-        BridgeEval eval{};
-        eval.struct_size = sizeof(eval);
-        eval.reset = e.reset || camera.reset ? 1 : 0;
-        eval.color = describe(e.color_view.get(), e.color, vk::Format::eR16G16B16A16Sfloat,
-                              eye_width, eye_height);
-        eval.depth = describe(e.depth_view.get(), e.depth, vk::Format::eR32Sfloat, eye_width,
-                              eye_height);
-        eval.motion = describe(e.motion_view.get(), e.motion, vk::Format::eR16G16Sfloat,
-                               eye_width, eye_height);
-        eval.output = describe(e.output_view.get(), e.output, vk::Format::eR16G16B16A16Sfloat,
-                               eye_width, eye_height);
-        eval.jitter_x = camera.jitter_x;
-        eval.jitter_y = camera.jitter_y;
-        eval.mv_scale_x = 1.0f;
-        eval.mv_scale_y = 1.0f;
-        eval.render_width = eye_width;
-        eval.render_height = eye_height;
-        const Bridge& bridge = GetBridge();
-        if (bridge.evaluate(static_cast<VkCommandBuffer>(cmdbuf), eye, &eval) == 1) {
-            e.reset = false;
-            result = e.output;
-            have_result = true;
-            // NGX leaves its writes behind without saying so: everything is waited for.
-            Barrier(cmdbuf, e.output, vk::ImageLayout::eGeneral,
-                    vk::ImageLayout::eTransferSrcOptimal, All,
-                    vk::AccessFlagBits2::eMemoryWrite, Transfer,
-                    vk::AccessFlagBits2::eTransferRead);
-        } else {
-            LOG_ERROR(Render_Vulkan, "Farpoint DLAA: DLSS could not process a frame: {}",
-                      bridge.Error());
-            dlss_failed = true;
+    vk::Image result = color.image;
+    if (mode == 2) {
+        Barrier(cmdbuf, color.image, vk::ImageLayout::eGeneral,
+                vk::ImageLayout::eTransferSrcOptimal, Compute, vk::AccessFlagBits2::eShaderWrite,
+                Transfer, vk::AccessFlagBits2::eTransferRead);
+    } else {
+        // The inputs to the helper; its output image goes to it as well the first time.
+        Give(cmdbuf, color, vk::ImageLayout::eGeneral, Compute, ShaderRw);
+        Give(cmdbuf, motion, vk::ImageLayout::eGeneral, Compute,
+             vk::AccessFlagBits2::eShaderWrite);
+        Give(cmdbuf, depth_copy, vk::ImageLayout::eGeneral, Compute,
+             vk::AccessFlagBits2::eShaderWrite);
+        if (!output.external) {
+            Give(cmdbuf, output, vk::ImageLayout::eGeneral, vk::PipelineStageFlagBits2::eNone,
+                 vk::AccessFlagBits2::eNone);
         }
+        const u64 job = ++jobs;
+        SubmitInfo submit{};
+        submit.AddSignal(to_helper, job);
+        scheduler.Flush(submit);
+
+        Protocol::Job message{};
+        message.magic = Protocol::Magic;
+        message.type = Protocol::Type::Job;
+        message.job = job;
+        message.eye = static_cast<u32>(eye);
+        message.reset = e.reset || camera.reset ? 1 : 0;
+        message.jitter_x = camera.jitter_x;
+        message.jitter_y = camera.jitter_y;
+        helper->sent_at.store(NowMs());
+        helper->sent.store(job);
+        // (From here every submission waits for the helper's output of this job.)
+        wait_for.store(job, std::memory_order_release);
+#ifdef _WIN32
+        DWORD written = 0;
+        if (!WriteFile(helper->pipe, &message, sizeof(message), &written, nullptr) ||
+            written != sizeof(message)) {
+            std::scoped_lock lock{helper->fail_mutex};
+            if (helper->state.load() != Helper::State::Failed) {
+                helper->state.store(Helper::State::Failed);
+                LOG_ERROR(Render_Vulkan, "Farpoint DLAA: the helper cannot be reached: off");
+                const auto [counter_result, reached] = device.getSemaphoreCounterValue(from_helper);
+                if (counter_result == vk::Result::eSuccess && reached < job) {
+                    (void)device.signalSemaphore(
+                        vk::SemaphoreSignalInfo{.semaphore = from_helper, .value = job});
+                }
+            }
+        }
+#endif
+        e.reset = false;
+
+        cmdbuf = scheduler.CommandBuffer();
+        Take(cmdbuf, output, vk::ImageLayout::eTransferSrcOptimal, Transfer,
+             vk::AccessFlagBits2::eTransferRead);
+        result = output.image;
     }
 
-    if (have_result) {
-        if (result == static_cast<vk::Image>(e.color)) {
-            Barrier(cmdbuf, e.color, vk::ImageLayout::eGeneral,
-                    vk::ImageLayout::eTransferSrcOptimal, Compute,
-                    vk::AccessFlagBits2::eShaderWrite, Transfer,
-                    vk::AccessFlagBits2::eTransferRead);
-        }
-        runtime.Transit(&scene, vk::ImageLayout::eTransferDstOptimal, Transfer,
-                        vk::AccessFlagBits2::eTransferWrite);
-        runtime.FlushBarriers();
-        cmdbuf.copyImage(result, vk::ImageLayout::eTransferSrcOptimal, scene.GetImage(),
-                         vk::ImageLayout::eTransferDstOptimal,
-                         vk::ImageCopy{
-                             .srcSubresource = color_layer,
-                             .dstSubresource = color_layer,
-                             .dstOffset = {origin, 0, 0},
-                             .extent = {eye_width, eye_height, 1},
-                         });
+    runtime.Transit(&scene, vk::ImageLayout::eTransferDstOptimal, Transfer,
+                    vk::AccessFlagBits2::eTransferWrite);
+    runtime.FlushBarriers();
+    cmdbuf = scheduler.CommandBuffer();
+    cmdbuf.copyImage(result, vk::ImageLayout::eTransferSrcOptimal, scene.GetImage(),
+                     vk::ImageLayout::eTransferDstOptimal,
+                     vk::ImageCopy{
+                         .srcSubresource = color_layer,
+                         .dstSubresource = color_layer,
+                         .dstOffset = {origin, 0, 0},
+                         .extent = {eye_width, eye_height, 1},
+                     });
+    if (mode == 1) {
+        // Back to the helper for the next frame.
+        Give(cmdbuf, output, vk::ImageLayout::eTransferSrcOptimal, Transfer,
+             vk::AccessFlagBits2::eTransferRead);
     }
     // Back to what the tone mapper's draw had asked for.
-    runtime.Transit(&scene, vk::ImageLayout::eShaderReadOnlyOptimal, All,
-                    vk::AccessFlagBits2::eShaderRead);
+    runtime.Transit(&scene, vk::ImageLayout::eShaderReadOnlyOptimal,
+                    vk::PipelineStageFlagBits2::eAllCommands, vk::AccessFlagBits2::eShaderRead);
     runtime.FlushBarriers();
-    return have_result;
+    return true;
 }
 
 } // namespace Vulkan::FarpointDlss

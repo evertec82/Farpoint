@@ -203,6 +203,9 @@ Rasterizer::Rasterizer(const Instance& instance_, Scheduler& scheduler_, Runtime
     scheduler.SetSubmitCallback([this](Vulkan::SubmitInfo& info) {
         runtime.FlushBarriers();
         buffer_cache.SubmitPendingArenaBinds(info);
+        if (farpoint_dlss) {
+            farpoint_dlss->OnSubmit(info);
+        }
     });
     farpoint_dlss = std::make_unique<FarpointDlss::Pass>(instance, scheduler, runtime);
 }
