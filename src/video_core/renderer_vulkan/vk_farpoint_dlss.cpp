@@ -789,8 +789,8 @@ void Pass::DestroyPresentSlots() {
             if (slot.storage_views[eye]) {
                 device.destroyImageView(slot.storage_views[eye]);
             }
-            slot.views[eye] = {};
-            slot.storage_views[eye] = {};
+            slot.views[eye] = nullptr;
+            slot.storage_views[eye] = nullptr;
             slot.images[eye].reset();
             slot.frame[eye] = 0;
         }
