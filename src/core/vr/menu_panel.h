@@ -46,6 +46,7 @@ struct State {
     int dlss_mode{};
     int sharpen_percent{};
     Row selected{Row::TurnSpeed};
+    bool restart_needed{}; ///< a saved choice takes effect at the next start
 };
 
 namespace Detail {
@@ -359,8 +360,13 @@ inline void Draw(std::vector<uint8_t>& pixels, const State& state, bool bgra) {
         }
     }
 
-    canvas.CentredText(Height - 32, "UP/DOWN: CHOOSE   LEFT/RIGHT: CHANGE   INSERT: CLOSE", 2,
-                       Grey);
+    if (state.restart_needed) {
+        constexpr Colour Amber{1.0f, 0.74f, 0.25f, 1.0f};
+        canvas.CentredText(Height - 32, "CHANGE SAVED: RESTART FARPOINT TO APPLY IT", 2, Amber);
+    } else {
+        canvas.CentredText(Height - 32, "UP/DOWN: CHOOSE   LEFT/RIGHT: CHANGE   INSERT: CLOSE", 2,
+                           Grey);
+    }
 
     if (bgra) {
         for (size_t i = 0; i < pixels.size(); i += 4) {

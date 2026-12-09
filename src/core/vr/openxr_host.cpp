@@ -416,6 +416,11 @@ struct OpenXrHost::Impl {
     int turn_percent{MenuPanel::GamePercent};
     bool dlaa_saved{};
     int dlss_mode{};
+    // The DLSS mode this run started with (0 when it started without DLAA): the game's render
+    // size is chosen once, at start. A change of it while playing left DLSS a frame behind
+    // the picture (build 77), so a DLSS mode, or anti-aliasing while upscaling, chosen in the
+    // menu is saved and takes effect at the next start.
+    int running_quality{};
     int sharpen_percent{};
     MenuPanel::Row menu_row{MenuPanel::Row::TurnSpeed};
     int menu_seen_mode{-1};
@@ -1697,7 +1702,8 @@ struct OpenXrHost::Impl {
         if (std::getenv("SHADPS4_FARPOINT_DLAA") == nullptr) {
             Vulkan::FarpointDlss::SetMode(dlaa_saved ? 1 : 0);
         }
-        Vulkan::FarpointDlss::SetQuality(dlss_mode);
+        running_quality = Vulkan::FarpointDlss::Mode() == 1 ? dlss_mode : 0;
+        Vulkan::FarpointDlss::SetQuality(running_quality);
         Vulkan::FarpointDlss::SetSharpening(static_cast<float>(sharpen_percent) / 100.0f);
         LOG_INFO(Core_Vr,
                  "VR settings: smooth turning {}% of the game's own speed, anti-aliasing {}, "
@@ -1706,9 +1712,13 @@ struct OpenXrHost::Impl {
                  DlssModeNames[dlss_mode], sharpen_percent);
     }
 
+    /// Whether the saved choice differs from what this run renders with.
+    bool RestartNeeded() const {
+        return (dlaa_saved ? dlss_mode : 0) != running_quality;
+    }
+
     void SaveSettings() {
-        const int mode = Vulkan::FarpointDlss::Mode();
-        if (mode != 2) {
+        if (const int mode = Vulkan::FarpointDlss::Mode(); mode != 2 && running_quality == 0) {
             dlaa_saved = mode == 1;
         }
         std::ofstream file{SettingsPath()};
@@ -1846,12 +1856,23 @@ struct OpenXrHost::Impl {
             return true;
         }
         case MenuPanel::Row::AntiAliasing: {
-            const int mode = Vulkan::FarpointDlss::Mode();
             const int wanted = step > 0 ? 1 : 0;
+            if (running_quality > 0) {
+                // Upscaling: leaving DLAA would change the render size; saved for next time.
+                if (wanted == (dlaa_saved ? 1 : 0)) {
+                    return false;
+                }
+                dlaa_saved = wanted == 1;
+                LOG_INFO(Core_Vr, "VR settings: anti-aliasing {} from the next start",
+                         dlaa_saved ? "DLAA" : "the game's FXAA");
+                return true;
+            }
+            const int mode = Vulkan::FarpointDlss::Mode();
             if (wanted == mode) {
                 return false;
             }
             Vulkan::FarpointDlss::SetMode(wanted);
+            dlaa_saved = wanted == 1;
             LOG_INFO(Core_Vr, "VR settings: anti-aliasing {}",
                      wanted == 1 ? "DLAA" : "the game's FXAA");
             return true;
@@ -1862,8 +1883,8 @@ struct OpenXrHost::Impl {
                 return false;
             }
             dlss_mode = wanted;
-            Vulkan::FarpointDlss::SetQuality(dlss_mode);
-            LOG_INFO(Core_Vr, "VR settings: DLSS mode {}", DlssModeNames[dlss_mode]);
+            LOG_INFO(Core_Vr, "VR settings: DLSS mode {} from the next start",
+                     DlssModeNames[dlss_mode]);
             return true;
         }
         case MenuPanel::Row::Sharpening: {
@@ -2037,10 +2058,12 @@ struct OpenXrHost::Impl {
         const MenuPanel::State state{
             .turn_percent = turn_percent,
             .anti_aliasing = static_cast<MenuPanel::AntiAliasing>(
-                std::clamp(Vulkan::FarpointDlss::Mode(), 0, 2)),
+                running_quality > 0 ? (dlaa_saved ? 1 : 0)
+                                    : std::clamp(Vulkan::FarpointDlss::Mode(), 0, 2)),
             .dlss_mode = dlss_mode,
             .sharpen_percent = sharpen_percent,
             .selected = menu_row,
+            .restart_needed = RestartNeeded(),
         };
         MenuPanel::Draw(menu_pixels, state, menu_format == vk::Format::eB8G8R8A8Srgb);
         std::memcpy(menu_mapped, menu_pixels.data(), menu_pixels.size());
