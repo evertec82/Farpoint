@@ -47,6 +47,10 @@ public:
     }
 
     /// Returns the Vulkan device
+    bool HasFarpointDlssExtensions() const {
+        return farpoint_dlss_extensions_enabled;
+    }
+
     vk::Device GetDevice() const {
         return *device;
     }
@@ -493,6 +497,7 @@ private:
 private:
     vk::UniqueInstance instance;
     vk::PhysicalDevice physical_device;
+    bool farpoint_dlss_extensions_enabled{};
     vk::UniqueDevice device;
     vk::PhysicalDeviceProperties properties;
     vk::PhysicalDeviceMemoryProperties memory_properties;

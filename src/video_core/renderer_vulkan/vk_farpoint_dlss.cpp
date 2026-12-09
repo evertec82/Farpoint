@@ -427,7 +427,7 @@ void Pass::Apply(int eye, u32 eye_width, u32 eye_height, VideoCore::Image& scene
     if (mode == 0 || eye < 0 || eye > 1) {
         return;
     }
-    if (mode == 1 && dlss_failed) {
+    if (mode == 1 && (dlss_failed || !instance.HasFarpointDlssExtensions())) {
         return;
     }
     if (scene.info.pixel_format != vk::Format::eR16G16B16A16Sfloat ||

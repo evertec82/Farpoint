@@ -393,11 +393,25 @@ bool Instance::CreateDevice() {
     // What NVIDIA's DLSS wants (Farpoint DLAA), if its bridge is there. (The names have to
     // outlive the making of the device.)
     static const std::vector<std::string> dlss_extensions = FarpointDlss::DeviceExtensions();
+    const auto base_extension_count = enabled_extensions.size();
+    farpoint_dlss_extensions_enabled = !dlss_extensions.empty();
     for (const std::string& name : dlss_extensions) {
+        // NGX also lists the legacy extension on devices using core buffer addresses.
+        // Vulkan forbids enabling it alongside the active Vulkan 1.2 feature (04748).
+        if (name == VK_EXT_BUFFER_DEVICE_ADDRESS_EXTENSION_NAME &&
+            feature_chain.get<vk::PhysicalDeviceVulkan12Features>().bufferDeviceAddress) {
+            LOG_INFO(Render_Vulkan, "Farpoint DLAA: using core buffer device address");
+            continue;
+        }
         if (std::ranges::none_of(enabled_extensions,
                                  [&](const char* enabled) { return name == enabled; })) {
-            add_extension(name);
+            if (!add_extension(name)) {
+                farpoint_dlss_extensions_enabled = false;
+            }
         }
+    }
+    if (!farpoint_dlss_extensions_enabled) {
+        enabled_extensions.resize(base_extension_count);
     }
     const auto family_properties = physical_device.getQueueFamilyProperties();
     if (family_properties.empty()) {
@@ -638,6 +652,19 @@ bool Instance::CreateDevice() {
     }
 
     auto [device_result, dev] = physical_device.createDeviceUnique(device_chain.get());
+    if (device_result != vk::Result::eSuccess && enabled_extensions.size() > base_extension_count) {
+        LOG_WARNING(Render_Vulkan, "Farpoint DLAA: optional device extensions rejected ({}); "
+                                   "retrying with the emulator and headset extensions",
+                    vk::to_string(device_result));
+        farpoint_dlss_extensions_enabled = false;
+        device_chain.get().enabledExtensionCount = static_cast<u32>(base_extension_count);
+        auto retry = physical_device.createDeviceUnique(device_chain.get());
+        device_result = retry.result;
+        dev = std::move(retry.value);
+        if (device_result == vk::Result::eSuccess) {
+            LOG_INFO(Render_Vulkan, "Farpoint DLAA: base Vulkan device ready; mode 1 unavailable");
+        }
+    }
     if (device_result != vk::Result::eSuccess) {
         LOG_CRITICAL(Render_Vulkan, "Failed to create device: {}", vk::to_string(device_result));
         return false;
