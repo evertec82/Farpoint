@@ -49,6 +49,11 @@ extern std::atomic<int> g_top_level_class;
 extern std::atomic<u32> g_texture_refresh_requests;
 } // namespace Common
 
+namespace Vulkan::FarpointDlss { // video_core/renderer_vulkan/vk_farpoint_dlss.cpp
+int Mode();
+void SetMode(int mode);
+} // namespace Vulkan::FarpointDlss
+
 namespace Libraries::VrTracker {
 
 static bool g_library_initialized = false;
@@ -1821,6 +1826,18 @@ static void Keys(u64 base) {
             Sound(true);
         }
         w_was_down = w_down;
+        // Ctrl+Shift+G: DLAA off, on, motion vectors shown (beeps: one low = off, one high =
+        // DLAA, two high = the motion view).
+        static bool g_was_down = false;
+        const bool g_down = chord && (GetAsyncKeyState('G') & 0x8000) != 0;
+        if (g_down && !g_was_down) {
+            const int mode = (Vulkan::FarpointDlss::Mode() + 1) % 3;
+            Vulkan::FarpointDlss::SetMode(mode);
+            static constexpr const char* names[] = {"off", "DLAA", "motion vectors shown"};
+            LOG_INFO(Lib_VrTracker, "Farpoint: DLAA mode {} ({})", mode, names[mode]);
+            Count(mode);
+        }
+        g_was_down = g_down;
     }
     if (g_count == 0) {
         return;

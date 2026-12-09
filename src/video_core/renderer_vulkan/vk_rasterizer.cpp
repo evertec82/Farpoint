@@ -204,6 +204,7 @@ Rasterizer::Rasterizer(const Instance& instance_, Scheduler& scheduler_, Runtime
         runtime.FlushBarriers();
         buffer_cache.SubmitPendingArenaBinds(info);
     });
+    farpoint_dlss = std::make_unique<FarpointDlss::Pass>(instance, scheduler, runtime);
 }
 
 Rasterizer::~Rasterizer() = default;
@@ -492,7 +493,7 @@ static void Report() {
              g_depth_pitch, g_depth_height, g_depth_format);
 }
 
-/// An eye's frame ends with its FXAA draw.
+/// An eye's frame ends with its tone mapper (see EndTonemap).
 static void EndEyeFrame(int eye) {
     Eye& e = g_eyes[eye];
     ++e.frames;
@@ -550,8 +551,11 @@ static void EndEyeFrame(int eye) {
 }
 
 /// Every draw: FXAA, the tone mapper before it (which eye), and the depth targets written.
+static bool g_tonemap_draw = false;
+
 static void OnDraw(const AmdGpu::Regs& regs, const GraphicsPipeline* pipeline) {
     g_in_fxaa = false;
+    g_tonemap_draw = false;
     if (!Enabled()) {
         return;
     }
@@ -569,6 +573,7 @@ static void OnDraw(const AmdGpu::Regs& regs, const GraphicsPipeline* pipeline) {
         const float left = regs.viewports[0].xoffset - std::abs(regs.viewports[0].xscale);
         const u32 pitch = regs.color_buffers[0].Address() != 0 ? regs.color_buffers[0].Pitch() : 0;
         g_tonemap_eye = left > pitch * 0.25f ? 1 : 0;
+        g_tonemap_draw = true;
         return;
     }
     if (hash != FxaaPs) {
@@ -586,6 +591,34 @@ static void OnDraw(const AmdGpu::Regs& regs, const GraphicsPipeline* pipeline) {
     g_fxaa_scissor[eye][2] = scissor.bottom_right_x;
     g_fxaa_scissor[eye][3] = scissor.bottom_right_y;
     g_fxaa_reads.clear();
+}
+
+/// After the draw's resources are bound (and with them the textures FXAA reads).
+static void OnResourcesBound() {
+    g_in_fxaa = false;
+}
+
+/// The eye whose tone mapper this draw is, or -1. (Its View buffer has been bound by now.)
+static int TonemapEye() {
+    return g_tonemap_draw ? g_tonemap_eye : -1;
+}
+
+/// Whether an eye's camera history is unusable: none yet, or the previous-frame matrices of
+/// this frame do not match the last frame's (a cut, a jump).
+static bool HistoryBroken(int eye) {
+    const Eye& e = g_eyes[eye];
+    if (!e.have_current || !e.have_previous) {
+        return true;
+    }
+    const float* now = e.current.data();
+    const float* before = e.previous.data();
+    return Deviation(now + 0x3F0 / 4, before + 0x040 / 4) > 1e-3f &&
+           Deviation(now + 0x4F0 / 4, before + 0x000 / 4) > 1e-3f;
+}
+
+/// An eye's frame ends with its tone mapper (after DLAA, if on).
+static void EndTonemap(int eye) {
+    g_tonemap_draw = false;
     EndEyeFrame(eye);
     if (eye == 1) {
         g_depth = g_frame_depth;
@@ -593,15 +626,6 @@ static void OnDraw(const AmdGpu::Regs& regs, const GraphicsPipeline* pipeline) {
         g_depth_height = g_frame_depth_height;
         g_depth_format = g_frame_depth_format;
         g_frame_depth_pitch = 0;
-    }
-}
-
-static void OnResourcesBound() {
-    if (!g_in_fxaa) {
-        return;
-    }
-    g_in_fxaa = false;
-    if (g_tonemap_eye == 1) {
         const auto now = Clock::now();
         if (now - g_period >= std::chrono::seconds{1}) {
             g_period = now;
@@ -1158,6 +1182,7 @@ void Rasterizer::Draw(bool is_indexed, u32 index_offset) {
     }
     EyeCensus(regs, pipeline, regs.num_indices * regs.num_instances.NumInstances());
     DlssProbe::OnDraw(regs, pipeline);
+    farpoint_scene_id = {};
     DlssProbe::TraceDraw(regs, pipeline, memory);
     FrameCapture(regs, pipeline, regs.num_indices * regs.num_instances.NumInstances(),
                  is_indexed);
@@ -1175,6 +1200,10 @@ void Rasterizer::Draw(bool is_indexed, u32 index_offset) {
     }
     DlssProbe::OnResourcesBound();
     DlssProbe::TraceEnd();
+    if (const int eye = DlssProbe::TonemapEye(); eye >= 0) {
+        ApplyFarpointDlss(eye);
+        DlssProbe::EndTonemap(eye);
+    }
     const auto state = BeginRendering(pipeline);
 
     BindVertexBuffers(pipeline);
@@ -1208,6 +1237,59 @@ void Rasterizer::Draw(bool is_indexed, u32 index_offset) {
     DebugState.IncDrawCall();
 
     ResetBindings(false);
+}
+
+void Rasterizer::ApplyFarpointDlss(int eye) {
+    if (FarpointDlss::Mode() == 0) {
+        farpoint_dlss->Off();
+        return;
+    }
+    const DlssProbe::Eye& view = DlssProbe::g_eyes[eye];
+    const auto& regs = liverpool->regs;
+    static u32 misses = 0;
+    const auto miss = [&](const char* why) {
+        if (misses++ < 16) {
+            LOG_WARNING(Render_Vulkan, "Farpoint DLAA: {} eye left as it is: {}",
+                        eye == 0 ? "left" : "right", why);
+        }
+    };
+    if (!view.have_current) {
+        return miss("no View buffer this frame");
+    }
+    if (!farpoint_scene_id) {
+        return miss("the tone mapper reads no HDR scene colour");
+    }
+    const float* v = view.current.data();
+    const u32 eye_width = static_cast<u32>(v[0x770 / 4]);
+    const u32 eye_height = static_cast<u32>(v[0x774 / 4]);
+    if (!regs.depth_buffer.DepthValid() || regs.depth_buffer.Pitch() < eye_width * 2) {
+        return miss("the depth target set is not the two-eye scene depth");
+    }
+    VideoCore::TextureCache::ImageDesc desc(regs.depth_buffer, regs.depth_view,
+                                            regs.depth_control,
+                                            regs.depth_htile_data_base.GetAddress(),
+                                            liverpool->last_db_extent);
+    const auto depth_id = texture_cache.FindImage(desc);
+    if (!depth_id) {
+        return miss("the scene depth is not in the texture cache");
+    }
+    auto& depth = texture_cache.GetImage(depth_id);
+    if (!depth.info.props.is_depth) {
+        return miss("the depth target is not a depth image");
+    }
+    VideoCore::ImageViewInfo view_info{};
+    view_info.format = vk::Format::eR32Sfloat; // the depth aspect (see ImageView)
+    const vk::ImageView depth_view = *depth.FindView(view_info).image_view;
+    // (Looked up last: FindImage may have changed what an image id refers to.)
+    auto& scene = texture_cache.GetImage(farpoint_scene_id);
+
+    FarpointDlss::Pass::Camera camera{};
+    std::copy(v + 0x6E0 / 4, v + 0x6E0 / 4 + 16, camera.clip_to_prev.begin());
+    // TemporalAAParams: (sample index, sample count, jitter x, jitter y), jitter in pixels.
+    camera.jitter_x = v[0x890 / 4 + 2];
+    camera.jitter_y = v[0x890 / 4 + 3];
+    camera.reset = DlssProbe::HistoryBroken(eye);
+    farpoint_dlss->Apply(eye, eye_width, eye_height, scene, depth, depth_view, camera);
 }
 
 void Rasterizer::DrawIndirect(bool is_indexed, VAddr arg_address, u32 offset, u32 stride,
@@ -2026,6 +2108,13 @@ void Rasterizer::BindTextures(const Shader::Info& stage, Shader::Backend::Bindin
 
             auto& image = texture_cache.GetImage(image_id);
             auto& image_view = texture_cache.FindTexture(image_id, desc);
+            // Farpoint: the HDR scene colour the tone mapper reads (both eyes side by side).
+            if (DlssProbe::TonemapEye() >= 0 && !is_storage &&
+                image.info.pixel_format == vk::Format::eR16G16B16A16Sfloat &&
+                image.info.size.width >= 1024 && image.info.resources.levels == 1 &&
+                image.info.resources.layers == 1) {
+                farpoint_scene_id = image_id;
+            }
             const auto binding = image.binding;
 
             // The image is either bound as storage in a separate descriptor or bound as render

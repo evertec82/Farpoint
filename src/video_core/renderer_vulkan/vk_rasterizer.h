@@ -7,6 +7,7 @@
 #include "common/shared_first_mutex.h"
 #include "video_core/buffer_cache/buffer_cache.h"
 #include "video_core/page_manager.h"
+#include "video_core/renderer_vulkan/vk_farpoint_dlss.h"
 #include "video_core/renderer_vulkan/vk_pipeline_cache.h"
 #include "video_core/renderer_vulkan/vk_scheduler.h"
 #include "video_core/texture_cache/texture_cache.h"
@@ -123,6 +124,8 @@ private:
     void BindTextures(const Shader::Info& stage, Shader::Backend::Bindings& binding);
     bool BindResources(const Pipeline* pipeline);
     void DumpSkyCapture();
+    /// Farpoint: DLAA (or the motion view) on eye `eye`'s scene colour, before its tone mapper.
+    void ApplyFarpointDlss(int eye);
 
     void BindVertexBuffers(const GraphicsPipeline* pipeline);
     void BindIndexBuffer(u32 index_offset = 0, bool is_indirect = false);
@@ -178,6 +181,9 @@ private:
     bool needs_barrier{};
     u64 draw_batch_tick{};
     u32 draw_batch_commands{};
+
+    std::unique_ptr<FarpointDlss::Pass> farpoint_dlss;
+    VideoCore::ImageId farpoint_scene_id{}; ///< the scene colour the tone mapper reads
 };
 
 } // namespace Vulkan

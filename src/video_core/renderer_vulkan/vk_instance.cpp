@@ -12,6 +12,7 @@
 #include "imgui/renderer/imgui_core.h"
 #include "sdl_window.h"
 #include "video_core/renderer_vulkan/liverpool_to_vk.h"
+#include "video_core/renderer_vulkan/vk_farpoint_dlss.h"
 #include "video_core/renderer_vulkan/vk_instance.h"
 #include "video_core/renderer_vulkan/vk_platform.h"
 
@@ -389,6 +390,15 @@ bool Instance::CreateDevice() {
         }
     }
 #endif
+    // What NVIDIA's DLSS wants (Farpoint DLAA), if its bridge is there. (The names have to
+    // outlive the making of the device.)
+    static const std::vector<std::string> dlss_extensions = FarpointDlss::DeviceExtensions();
+    for (const std::string& name : dlss_extensions) {
+        if (std::ranges::none_of(enabled_extensions,
+                                 [&](const char* enabled) { return name == enabled; })) {
+            add_extension(name);
+        }
+    }
     const auto family_properties = physical_device.getQueueFamilyProperties();
     if (family_properties.empty()) {
         LOG_CRITICAL(Render_Vulkan, "Physical device reported no queues.");

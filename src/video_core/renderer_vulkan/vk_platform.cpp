@@ -22,6 +22,7 @@
 #include "core/emulator_settings.h"
 #include "core/vr/openxr_host.h"
 #include "sdl_window.h"
+#include "video_core/renderer_vulkan/vk_farpoint_dlss.h"
 #include "video_core/renderer_vulkan/vk_platform.h"
 
 #ifdef __APPLE__
@@ -217,6 +218,15 @@ std::vector<const char*> GetInstanceExtensions(Frontend::WindowSystemType window
         }
     }
 #endif
+    // What NVIDIA's DLSS wants (Farpoint DLAA), if its bridge is there.
+    static std::vector<std::string> dlss_extensions;
+    dlss_extensions = FarpointDlss::InstanceExtensions();
+    for (const std::string& name : dlss_extensions) {
+        if (std::ranges::none_of(extensions,
+                                 [&](const char* present) { return name == present; })) {
+            extensions.push_back(name.c_str());
+        }
+    }
     // Sanitize extension list
     std::erase_if(extensions, [&](const char* extension) -> bool {
         const auto it =

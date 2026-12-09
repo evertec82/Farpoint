@@ -1,0 +1,52 @@
+// SPDX-FileCopyrightText: Copyright 2026 shadPS4 Emulator Project
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+// Farpoint, DLAA: one eye's camera motion vectors and depth, from the scene depth and the
+// eye's ClipToPrevClip (UE4's View buffer). Motion is the previous position minus the current
+// one, in pixels of the eye, as DLSS takes it. With `mode` 1 the eye's picture is tinted by the
+// motion instead (unchanged where nothing moves; red/cyan for left/right motion, green/magenta
+// for up/down), to check the vectors by eye.
+
+#version 450
+
+layout(local_size_x = 8, local_size_y = 8) in;
+
+layout(set = 0, binding = 0) uniform sampler2D scene_depth; // both eyes, side by side
+layout(set = 0, binding = 1, rg16f) uniform writeonly image2D motion;
+layout(set = 0, binding = 2, r32f) uniform writeonly image2D depth_out;
+layout(set = 0, binding = 3, rgba16f) uniform image2D eye_color;
+
+layout(push_constant) uniform Constants {
+    // ClipToPrevClip as UE4 stores it (row-major, for row vectors): read as a GLSL matrix it is
+    // the transpose, which multiplies column vectors the same way.
+    mat4 clip_to_prev;
+    ivec2 origin; // the eye's left edge in the two-eye depth target
+    ivec2 size;   // the eye's size
+    int mode;     // 0: motion and depth; 1: also tint the picture by the motion
+};
+
+void main() {
+    const ivec2 pixel = ivec2(gl_GlobalInvocationID.xy);
+    if (pixel.x >= size.x || pixel.y >= size.y) {
+        return;
+    }
+    const float depth = texelFetch(scene_depth, origin + pixel, 0).r;
+    // UE4: screen position = clip.xy / clip.w, uv = screen * (0.5, -0.5) + 0.5.
+    const vec2 uv = (vec2(pixel) + 0.5) / vec2(size);
+    const vec2 screen = vec2(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0);
+    const vec4 previous = clip_to_prev * vec4(screen, depth, 1.0);
+    vec2 delta = vec2(0.0);
+    if (abs(previous.w) > 1e-6) {
+        const vec2 previous_screen = previous.xy / previous.w;
+        const vec2 previous_uv = vec2(previous_screen.x * 0.5 + 0.5, 0.5 - previous_screen.y * 0.5);
+        delta = (previous_uv - uv) * vec2(size);
+    }
+    imageStore(motion, pixel, vec4(delta, 0.0, 0.0));
+    imageStore(depth_out, pixel, vec4(depth, 0.0, 0.0, 0.0));
+    if (mode == 1) {
+        const vec4 color = imageLoad(eye_color, pixel);
+        const vec2 m = clamp(delta / 12.0, vec2(-1.0), vec2(1.0));
+        const vec3 tint = vec3(1.0 + m.x, 1.0 + m.y, 1.0 - 0.5 * (abs(m.x) + abs(m.y)));
+        imageStore(eye_color, pixel, vec4(color.rgb * tint, color.a));
+    }
+}
