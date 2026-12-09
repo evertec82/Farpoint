@@ -42,6 +42,13 @@ namespace FarpointDlss {
 int Mode();
 void SetMode(int mode);
 
+/// Whether the game should offset its camera by a sub-pixel amount each frame (UE4's temporal
+/// AA jitter; see vr_tracker.cpp): while DLAA runs, and only then.
+bool JitterWanted();
+/// Which way the offsets are told to DLAA: bit 0 turns x round, bit 1 y (Ctrl+Shift+H).
+int JitterFlip();
+void SetJitterFlip(int flip);
+
 /// Vulkan extensions to enable for DLSS in the emulator's own instance and device: none, as
 /// DLSS has a device of its own in the helper.
 std::vector<std::string> InstanceExtensions();

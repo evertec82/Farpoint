@@ -38,6 +38,8 @@ namespace Protocol = FarpointDlssProtocol;
 namespace {
 
 std::atomic<int> g_mode{-1};
+std::atomic<bool> g_jitter_wanted{false};
+std::atomic<int> g_jitter_flip{-1};
 
 struct Push {
     float clip_to_prev[16];
@@ -89,6 +91,27 @@ int Mode() {
 
 void SetMode(int mode) {
     g_mode.store(std::clamp(mode, 0, 2), std::memory_order_relaxed);
+}
+
+bool JitterWanted() {
+    return g_jitter_wanted.load(std::memory_order_relaxed);
+}
+
+int JitterFlip() {
+    int flip = g_jitter_flip.load(std::memory_order_relaxed);
+    if (flip < 0) {
+        // SHADPS4_FARPOINT_DLAA_JITTER_FLIP=0-3 (bit 0: x, bit 1: y).
+        const char* value = std::getenv("SHADPS4_FARPOINT_DLAA_JITTER_FLIP");
+        flip = value != nullptr && value[0] >= '0' && value[0] <= '3' ? value[0] - '0' : 0;
+        int expected = -1;
+        g_jitter_flip.compare_exchange_strong(expected, flip, std::memory_order_relaxed);
+        flip = g_jitter_flip.load(std::memory_order_relaxed);
+    }
+    return flip;
+}
+
+void SetJitterFlip(int flip) {
+    g_jitter_flip.store(flip & 3, std::memory_order_relaxed);
 }
 
 std::vector<std::string> InstanceExtensions() {
@@ -616,6 +639,7 @@ void Pass::Give(vk::CommandBuffer cmdbuf, SharedImage& image, vk::ImageLayout la
 }
 
 void Pass::Off() {
+    g_jitter_wanted.store(false, std::memory_order_relaxed);
     if (last_mode != 0) {
         LOG_INFO(Render_Vulkan, "Farpoint DLAA: mode 0 (off)");
         last_mode = 0;
@@ -663,9 +687,11 @@ bool Pass::Apply(int eye, u32 eye_width, u32 eye_height, VideoCore::Image& scene
             return false;
         }
         if (!helper || helper->state.load() != Helper::State::Ready) {
+            g_jitter_wanted.store(false, std::memory_order_relaxed);
             return false;
         }
     }
+    g_jitter_wanted.store(mode == 1, std::memory_order_relaxed);
 
     scheduler.EndRendering();
     runtime.Transit(&scene, vk::ImageLayout::eTransferSrcOptimal,
@@ -784,8 +810,9 @@ bool Pass::Apply(int eye, u32 eye_width, u32 eye_height, VideoCore::Image& scene
         message.job = job;
         message.eye = static_cast<u32>(eye);
         message.reset = e.reset || camera.reset ? 1 : 0;
-        message.jitter_x = camera.jitter_x;
-        message.jitter_y = camera.jitter_y;
+        const int flip = JitterFlip();
+        message.jitter_x = (flip & 1) != 0 ? -camera.jitter_x : camera.jitter_x;
+        message.jitter_y = (flip & 2) != 0 ? -camera.jitter_y : camera.jitter_y;
         helper->sent_at.store(NowMs());
         helper->sent.store(job);
         // (From here every submission waits for the helper's output of this job.)

@@ -52,6 +52,9 @@ extern std::atomic<u32> g_texture_refresh_requests;
 namespace Vulkan::FarpointDlss { // video_core/renderer_vulkan/vk_farpoint_dlss.cpp
 int Mode();
 void SetMode(int mode);
+bool JitterWanted();
+int JitterFlip();
+void SetJitterFlip(int flip);
 } // namespace Vulkan::FarpointDlss
 
 namespace Libraries::VrTracker {
@@ -1838,6 +1841,51 @@ static void Keys(u64 base) {
             Count(mode);
         }
         g_was_down = g_down;
+        // Ctrl+Shift+H: which way the camera's sub-pixel offset is told to DLAA (1-4 beeps:
+        // as UE4 has it, x turned round, y turned round, both).
+        static bool h_was_down = false;
+        const bool h_down = chord && (GetAsyncKeyState('H') & 0x8000) != 0;
+        if (h_down && !h_was_down) {
+            const int flip = (Vulkan::FarpointDlss::JitterFlip() + 1) % 4;
+            Vulkan::FarpointDlss::SetJitterFlip(flip);
+            static constexpr const char* names[] = {"as UE4 has it", "x turned round",
+                                                    "y turned round", "both turned round"};
+            LOG_INFO(Lib_VrTracker, "Farpoint: DLAA camera offset {} ({})", flip, names[flip]);
+            Count(flip + 1);
+        }
+        h_was_down = h_down;
+
+        // The camera's sub-pixel offset a frame (UE4's temporal AA jitter), while DLAA runs and
+        // only then. The game has the code; it runs it only for its own temporal AA (AA method
+        // 2, view+0x11F0). The one compare that decides it, at 0x00FE6DA6
+        // (cmp dword [rbx+r14+0x11F0], 2; jne 0x00FE6E60), is made to compare with 1 (FXAA,
+        // what the game uses) while DLAA runs, and back to 2 when it does not. Nothing else
+        // of method 2 changes: the temporal AA pass itself is chosen elsewhere. The offsets
+        // reach the View buffer's TemporalAAParams; ClipToPrevClip is made without them.
+        static int jitter_state = -1; // -1 not checked; 0 unusable; 1 checked
+        static bool jitter_on = false;
+        constexpr u64 JitterCompare = 0x00FE6DA6;
+        u8* const compare = reinterpret_cast<u8*>(base + JitterCompare);
+        if (jitter_state < 0) {
+            static constexpr u8 Expected[] = {0x42, 0x83, 0xBC, 0x33, 0xF0, 0x11, 0x00, 0x00};
+            static constexpr u8 Branch[] = {0x0F, 0x85, 0xAB, 0x00, 0x00, 0x00};
+            const bool as_expected = std::memcmp(compare, Expected, sizeof(Expected)) == 0 &&
+                                     compare[8] == 0x02 &&
+                                     std::memcmp(compare + 9, Branch, sizeof(Branch)) == 0;
+            jitter_state = as_expected ? 1 : 0;
+            if (!as_expected) {
+                LOG_WARNING(Lib_VrTracker,
+                            "Farpoint DLAA: the game's temporal AA jitter code is not as "
+                            "expected: no camera offsets");
+            }
+        }
+        const bool want = jitter_state == 1 && Vulkan::FarpointDlss::JitterWanted();
+        if (jitter_state == 1 && want != jitter_on) {
+            jitter_on = want;
+            compare[8] = want ? 0x01 : 0x02;
+            LOG_INFO(Lib_VrTracker, "Farpoint DLAA: the game's camera offsets {}",
+                     want ? "on" : "off");
+        }
     }
     if (g_count == 0) {
         return;
