@@ -34,6 +34,7 @@ public:
     virtual ~Pipeline();
 
     vk::Pipeline Handle() const;
+    vk::Pipeline TryHandle() const;
 
     vk::PipelineLayout GetLayout() const noexcept {
         return *pipeline_layout;

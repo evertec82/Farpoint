@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 #pragma once
 
+#include <algorithm>
 #include <condition_variable>
 #include <deque>
 #include <functional>
@@ -8,21 +9,34 @@
 #include <mutex>
 #include <thread>
 #include <type_traits>
+#include <vector>
 
 namespace Common {
 
-// One worker and a bounded queue: compiling a burst must not consume every CPU
-// core or retain an unbounded number of pipeline snapshots. Tasks never skip.
+// Multi-threaded worker pool with a bounded queue for asynchronous pipeline compilation.
 class CompileWorker {
 public:
-    CompileWorker() : worker{[this] { Run(); }} {}
+    explicit CompileWorker(unsigned thread_count = 0) {
+        if (thread_count == 0) {
+            const unsigned hw = std::thread::hardware_concurrency();
+            thread_count = std::clamp(hw / 2u, 2u, 6u);
+        }
+        workers.reserve(thread_count);
+        for (unsigned i = 0; i < thread_count; ++i) {
+            workers.emplace_back([this] { Run(); });
+        }
+    }
     ~CompileWorker() {
         {
             std::lock_guard lock{mutex};
             stopping = true;
         }
         changed.notify_all();
-        worker.join(); // Drain before the device/cache and snapshots are destroyed.
+        for (auto& w : workers) {
+            if (w.joinable()) {
+                w.join(); // Drain before the device/cache and snapshots are destroyed.
+            }
+        }
     }
 
     template <typename F>
@@ -32,7 +46,7 @@ public:
         auto result = task->get_future();
         {
             std::unique_lock lock{mutex};
-            changed.wait(lock, [this] { return tasks.size() < 16; });
+            changed.wait(lock, [this] { return tasks.size() < 128; });
             tasks.emplace_back([task] { (*task)(); });
         }
         changed.notify_all();
@@ -41,7 +55,7 @@ public:
 
     void WaitIdle() {
         std::unique_lock lock{mutex};
-        changed.wait(lock, [this] { return tasks.empty() && !active; });
+        changed.wait(lock, [this] { return tasks.empty() && active_count == 0; });
     }
 
 private:
@@ -54,16 +68,16 @@ private:
                 if (tasks.empty()) {
                     return;
                 }
-                active = true;
+                ++active_count;
                 task = std::move(tasks.front());
                 tasks.pop_front();
             }
             changed.notify_all();
-            task(); // packaged_task transports failures to the mandatory bind wait.
+            task(); // packaged_task transports failures to the bind wait.
             task = {};
             {
                 std::lock_guard lock{mutex};
-                active = false;
+                --active_count;
             }
             changed.notify_all();
         }
@@ -72,9 +86,9 @@ private:
     std::mutex mutex;
     std::condition_variable changed;
     std::deque<std::function<void()>> tasks;
-    bool active{};
+    unsigned active_count{};
     bool stopping{};
-    std::thread worker;
+    std::vector<std::thread> workers;
 };
 
 } // namespace Common

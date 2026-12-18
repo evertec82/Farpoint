@@ -337,7 +337,10 @@ PipelineCache::PipelineCache(const Instance& instance_, Scheduler& scheduler_,
     pipeline_cache = std::move(cache);
     const char* async = std::getenv("SHADPS4_ASYNC_PIPELINES");
     if (!async || std::strcmp(async, "0") != 0) compiler = std::make_unique<Common::CompileWorker>();
-    LOG_INFO(Render_Vulkan, "Async graphics pipelines: {} (wait before draw)", bool(compiler));
+    const char* async_skip = std::getenv("SHADPS4_ASYNC_PIPELINES_SKIP");
+    const bool skip_enabled = !async_skip || std::strcmp(async_skip, "0") != 0;
+    LOG_INFO(Render_Vulkan, "Async graphics pipelines: {} ({})", bool(compiler),
+             skip_enabled ? "skip world draws while compiling" : "wait before draw");
     WarmUp();
 }
 

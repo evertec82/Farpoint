@@ -16,5 +16,5 @@ $env:PATH = "$llvmBin;$(Split-Path $ninjaExe);$env:PATH"
 $buildDir = Join-Path $repoRoot 'build-upstream'
 & $cmakeExe -S $repoRoot -B $buildDir -G Ninja "-DCMAKE_MAKE_PROGRAM=$ninjaExe" "-DCMAKE_C_COMPILER=$llvmBin/clang-cl.exe" "-DCMAKE_CXX_COMPILER=$llvmBin/clang-cl.exe" "-DCMAKE_RC_COMPILER=$llvmBin/llvm-rc.exe" '-DCMAKE_BUILD_TYPE=Release' '-DCMAKE_MSVC_RUNTIME_LIBRARY=MultiThreadedDLL' '-DENABLE_DISCORD_RPC=OFF' '-DENABLE_UPDATER=OFF' '-DENABLE_OPENXR=ON' '-DPython3_EXECUTABLE=C:/Users/jonat/.cache/codex-runtimes/codex-primary-runtime/dependencies/python/python.exe' '-DALSOFT_UPDATE_BUILD_VERSION=OFF'
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-& $cmakeExe --build $buildDir --target shadps4 --parallel 8 -- -k 0
+& $cmakeExe --build $buildDir --target shadps4 farpoint_dlss_host --parallel 8 -- -k 0
 exit $LASTEXITCODE

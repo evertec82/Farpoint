@@ -40,6 +40,16 @@ vk::Pipeline Pipeline::Handle() const {
     return *pipeline;
 }
 
+vk::Pipeline Pipeline::TryHandle() const {
+    if (compilation.valid()) {
+        if (compilation.wait_for(std::chrono::seconds{0}) != std::future_status::ready) {
+            return {};
+        }
+        pipeline = compilation.get();
+    }
+    return *pipeline;
+}
+
 
 
 void Pipeline::BindResources(DescriptorWrites& set_writes,

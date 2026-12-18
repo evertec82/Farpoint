@@ -1201,6 +1201,16 @@ void Rasterizer::Draw(bool is_indexed, u32 index_offset) {
     if (!pipeline) {
         return;
     }
+    static const bool async_skip = [] {
+        const char* v = std::getenv("SHADPS4_ASYNC_PIPELINES_SKIP");
+        return !v || std::strcmp(v, "0") != 0;
+    }();
+    // Skip non-fullscreen draws while their graphics pipeline is still compiling in the
+    // background to prevent VR frame-time spikes; fullscreen passes (<= 6 indices, e.g.
+    // tone map, FXAA, bloom, UI) still wait so the screen never flashes.
+    if (async_skip && regs.num_indices > 6 && !pipeline->TryHandle()) {
+        return;
+    }
     EyeCensus(regs, pipeline, regs.num_indices * regs.num_instances.NumInstances());
     DlssProbe::OnDraw(regs, pipeline);
     farpoint_scene_id = {};
@@ -1414,6 +1424,13 @@ void Rasterizer::DrawIndirect(bool is_indexed, VAddr arg_address, u32 offset, u3
     };
     const GraphicsPipeline* pipeline = pipeline_cache.GetGraphicsPipeline(params);
     if (!pipeline) {
+        return;
+    }
+    static const bool async_skip_indirect = [] {
+        const char* v = std::getenv("SHADPS4_ASYNC_PIPELINES_SKIP");
+        return !v || std::strcmp(v, "0") != 0;
+    }();
+    if (async_skip_indirect && !pipeline->TryHandle()) {
         return;
     }
     EyeCensus(liverpool->regs, pipeline, 0);
