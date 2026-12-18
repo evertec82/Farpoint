@@ -421,3 +421,9 @@ cmake-build-*
 
 # Nix Result symlink
 result
+
+# NVIDIA DLSS runtime, the Farpoint NGX bridge binary and NVIDIA's SDK: release archives only, never committed
+nvngx_dlss.dll
+Farpoint_DLSS.dll
+**/nvsdk_ngx*
+**/DLSS_SDK/

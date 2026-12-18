@@ -1504,7 +1504,8 @@ endif()
 
 if (WIN32)
     # Farpoint DLAA: the DLSS helper process (see src/video_core/renderer_vulkan/vk_farpoint_dlss.h).
-    # Nothing from NVIDIA is built in: it calls DLSS through BetterVR_DLSS.dll at run time.
+    # Nothing from NVIDIA is built in: it calls DLSS through Farpoint_DLSS.dll at run time
+    # (source in tools/farpoint-dlss-bridge, built separately against NVIDIA's SDK).
     add_executable(farpoint_dlss_host tools/farpoint-dlss-host/farpoint_dlss_host.cpp)
     target_include_directories(farpoint_dlss_host PRIVATE src)
     target_link_libraries(farpoint_dlss_host PRIVATE Vulkan::Headers)

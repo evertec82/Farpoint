@@ -9,7 +9,7 @@ These are fixes and discoveries made while playing the v0.9.6 build (`farpoint-u
 - Entry 12 says which commits are features and which are diagnostics.
 
 **Not in the emulator source:**
-- `nvngx_dlss.dll` and `BetterVR_DLSS.dll` (entry 10). They ship in release zips only and are never committed.
+- `nvngx_dlss.dll` and `Farpoint_DLSS.dll` (entry 10; the bridge's source is in `tools/farpoint-dlss-bridge/`). They ship in release zips only and are never committed.
 - The game patch of entry 01. It is a shadPS4 patch file (`patches/FarpointFixes/` in this folder) that goes in `pc-vr/user/patches/FarpointFixes/`.
 
 | # | Issue | Status | Files |

@@ -31,8 +31,8 @@ struct SubmitInfo;
 // cannot make a device with the extension DLSS needs in a process that has reserved the
 // console's address space, as this one has. The four images of each eye are made here with
 // memory that can be shared, handed to the helper once, and two timeline semaphores order the
-// work (see farpoint_dlss_protocol.h). The helper calls NVIDIA through BetterVR's bridge,
-// BetterVR_DLSS.dll; nothing from NVIDIA is built into the emulator.
+// work (see farpoint_dlss_protocol.h). The helper calls NVIDIA through the Farpoint NGX bridge,
+// Farpoint_DLSS.dll (tools/farpoint-dlss-bridge); nothing from NVIDIA is built into the emulator.
 //
 // Upscaling (Quality() above 0): the game is made to draw each eye smaller (r.ScreenPercentage,
 // set from vr_tracker.cpp), everything after the scene included, and DLSS makes each eye's

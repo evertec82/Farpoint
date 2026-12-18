@@ -7,8 +7,8 @@
 // (VK_NVX_binary_import) in a process that has already reserved the address space the emulator
 // reserves for the console's memory. This program has a device of its own on the same graphics
 // card, imports the eye images the emulator shares with it, and runs DLSS on them through
-// BetterVR's bridge (BetterVR_DLSS.dll, next to this program), so that nothing from NVIDIA is
-// built into either program. See farpoint_dlss_protocol.h for what the two say to each other.
+// the Farpoint NGX bridge (Farpoint_DLSS.dll, next to this program; source in
+// tools/farpoint-dlss-bridge), so that nothing from NVIDIA is built into either program. See farpoint_dlss_protocol.h for what the two say to each other.
 //
 // Usage: farpoint_dlss_host.exe <emulator process id> <log file>
 
@@ -72,7 +72,7 @@ struct ImportSemaphoreWin32HandleInfo {
 using PFN_ImportSemaphoreWin32Handle = VkResult(VKAPI_PTR*)(VkDevice,
                                                             const ImportSemaphoreWin32HandleInfo*);
 
-// --- BetterVR's NGX bridge (bvr_ngx_bridge.h, ABI 1) ------------------------------------------
+// --- the Farpoint NGX bridge (tools/farpoint-dlss-bridge/farpoint_ngx_bridge.h, ABI 1) ---------
 
 #pragma pack(push, 8)
 struct BridgeImage {
@@ -224,30 +224,30 @@ bool LoadVulkan(Vk& vk) {
 }
 
 bool LoadBridge(Bridge& bridge) {
-    void* module = LoadLibraryW(L"BetterVR_DLSS.dll");
+    void* module = LoadLibraryW(L"Farpoint_DLSS.dll");
     if (module == nullptr) {
-        Log("BetterVR_DLSS.dll could not be loaded (it belongs next to this program)");
+        Log("Farpoint_DLSS.dll could not be loaded (it belongs next to this program)");
         return false;
     }
     const auto get = [&](const char* name) { return GetProcAddress(module, name); };
-    bridge.abi = reinterpret_cast<int (*)()>(get("BvrNgx_AbiVersion"));
+    bridge.abi = reinterpret_cast<int (*)()>(get("FarpointNgx_AbiVersion"));
     bridge.required_extensions =
         reinterpret_cast<int (*)(uint32_t*, const char***, uint32_t*, const char***)>(
-            get("BvrNgx_RequiredExtensions"));
+            get("FarpointNgx_RequiredExtensions"));
     bridge.init = reinterpret_cast<int (*)(void*, void*, void*, void*, void*, const wchar_t*)>(
-        get("BvrNgx_Init"));
+        get("FarpointNgx_Init"));
     bridge.create_feature = reinterpret_cast<int (*)(void*, void*, int, uint32_t, uint32_t,
                                                      uint32_t, uint32_t, int, int, uint32_t)>(
-        get("BvrNgx_CreateFeature"));
+        get("FarpointNgx_CreateFeature"));
     bridge.evaluate =
-        reinterpret_cast<int (*)(void*, int, const BridgeEval*)>(get("BvrNgx_Evaluate"));
-    bridge.shutdown = reinterpret_cast<void (*)(void*)>(get("BvrNgx_Shutdown"));
-    bridge.last_error = reinterpret_cast<const char* (*)()>(get("BvrNgx_LastError"));
+        reinterpret_cast<int (*)(void*, int, const BridgeEval*)>(get("FarpointNgx_Evaluate"));
+    bridge.shutdown = reinterpret_cast<void (*)(void*)>(get("FarpointNgx_Shutdown"));
+    bridge.last_error = reinterpret_cast<const char* (*)()>(get("FarpointNgx_LastError"));
     if (bridge.abi == nullptr || bridge.required_extensions == nullptr ||
         bridge.init == nullptr || bridge.create_feature == nullptr ||
         bridge.evaluate == nullptr || bridge.shutdown == nullptr ||
         bridge.last_error == nullptr || bridge.abi() != 1) {
-        Log("BetterVR_DLSS.dll is not the expected version");
+        Log("Farpoint_DLSS.dll is not the expected version");
         return false;
     }
     return true;

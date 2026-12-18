@@ -42,7 +42,7 @@ The tester found Performance as sharp and steady as Quality at the canyon.
 | `src/video_core/texture_cache/sampler.cpp` | `Common::g_upscale_lod_bias` on anisotropic samplers |
 
 **Runtime files (not in the repository; release zip only):**
-- `BetterVR_DLSS.dll`: Braxus's BetterVR NGX bridge, ABI 1.
+- `Farpoint_DLSS.dll`: the NGX bridge, ABI 1. Source in `tools/farpoint-dlss-bridge/` (built separately against NVIDIA's SDK; see its README).
 - `nvngx_dlss.dll`: 310.9.16 was used.
 - Both go next to `shadps4.exe` and `farpoint_dlss_host.exe` in `pc-vr`.
 - Nothing from NVIDIA is compiled into either program.
@@ -80,7 +80,7 @@ The tester found Performance as sharp and steady as Quality at the canyon.
   1. The emulator makes each eye's colour, depth, motion and output images with exportable `OPAQUE_WIN32` memory, plus two exportable **timeline semaphores**, `to_helper` and `from_helper`.
   2. It starts the helper next to itself and opens the pipe `\\.\pipe\farpoint-dlss.<pid>`.
   3. It duplicates the handles into the helper and sends **Hello**: version 3, render size, output size, hdr flag, LUID, 8 image handles and sizes, 2 semaphores.
-  4. The helper imports everything, creates the DLSS features through `BetterVR_DLSS.dll`, and answers **Ready**.
+  4. The helper imports everything, creates the DLSS features through `Farpoint_DLSS.dll`, and answers **Ready**.
 - **Per eye, per frame:**
   1. The emulator writes the inputs.
   2. It releases them to `VK_QUEUE_FAMILY_EXTERNAL` and submits with a signal of `to_helper = job`.
