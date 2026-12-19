@@ -10,7 +10,7 @@ public static class FarpointProfiles {
  static void Str(BinaryWriter w,string s) { byte[] b=Encoding.UTF8.GetBytes(s+"\0");w.Write(b.Length);w.Write(b); }
  static byte[] ReadConfig(string path, string requested = "Refuge/Config/DefaultEngine.ini") {
   using(var f=File.OpenRead(path)) using(var r=new BinaryReader(f)) {
-   f.Position=f.Length-44; if(r.ReadUInt32()!=0x5a6f12e1||r.ReadUInt32()!=3) throw new InvalidDataException("Requires Farpoint 1.00 pak version 3");
+   f.Position=f.Length-44; if(r.ReadUInt32()!=0x5a6f12e1||r.ReadUInt32()!=3) throw new InvalidDataException("Requires Farpoint 1.00/1.08 pak version 3");
    long off=r.ReadInt64(),len=r.ReadInt64();byte[] hash=r.ReadBytes(20);
    if(off<0||len<0||len>64*1024*1024||off+len>f.Length-44)throw new InvalidDataException("Invalid pak index");
    f.Position=off;byte[] index=r.ReadBytes((int)len);if(BitConverter.ToString(Hash(index))!=BitConverter.ToString(hash))throw new InvalidDataException("Pak index checksum failed");
@@ -49,21 +49,27 @@ public static class FarpointProfiles {
   string assetName="Refuge/Content/Characters/TrackedCharacter/PlayerCharacterBP.uasset";
   byte[] asset=ReadConfig(pak,assetName);
   using(var r=new BinaryReader(new MemoryStream(asset))) {
-   r.BaseStream.Position=0xbd;int sprint=-1,floating=-1;
-   for(int i=0;i<0x66c;i++){string name=Str(r);r.ReadUInt32();if(name=="SprintSpeedModifier")sprint=i;if(name=="FloatProperty")floating=i;}
+   r.BaseStream.Position=20; int customVerCount=r.ReadInt32();
+   r.BaseStream.Position=24+customVerCount*20+4;
+   int folderLen=r.ReadInt32(); r.BaseStream.Position+=folderLen+4;
+   int nameCount=r.ReadInt32(), nameOffset=r.ReadInt32();
+   if(nameCount<=0||nameCount>100000||nameOffset<=0||nameOffset>=asset.Length)throw new InvalidDataException("Unsupported sprint asset header");
+   r.BaseStream.Position=nameOffset;int sprint=-1,floating=-1;
+   for(int i=0;i<nameCount;i++){string name=Str(r);r.ReadUInt32();if(name=="SprintSpeedModifier")sprint=i;if(name=="FloatProperty")floating=i;}
    if(sprint<0||floating<0)throw new InvalidDataException("Unsupported sprint asset");
    byte[] tag;using(var m=new MemoryStream())using(var w=new BinaryWriter(m)){w.Write(sprint);w.Write(0);w.Write(floating);w.Write(0);w.Write(4);w.Write(0);w.Write((byte)0);tag=m.ToArray();}
    int found=-1;
    for(int i=0;i<=asset.Length-tag.Length-4;i++){bool match=true;for(int j=0;j<tag.Length;j++)if(asset[i+j]!=tag[j]){match=false;break;}if(match){if(found>=0)throw new InvalidDataException("Ambiguous sprint property");found=i+tag.Length;}}
-   if(found<0||Math.Abs(BitConverter.ToSingle(asset,found)-1.35f)>0.0001f)throw new InvalidDataException("Unexpected sprint multiplier");
+   float cur=found>=0?BitConverter.ToSingle(asset,found):0f;
+   if(found<0||(Math.Abs(cur-1.35f)>0.0001f&&Math.Abs(cur-2.0f)>0.0001f))throw new InvalidDataException("Unexpected sprint multiplier");
    Array.Copy(BitConverter.GetBytes(3.0f),0,asset,found,4);
   }
   WriteOverride(Path.Combine(output,"pakchunk100-PCVR-Sprint_P.pak"),assetName,asset);
  }
  public static void Generate(string pak,string output) {
   string original=Encoding.UTF8.GetString(ReadConfig(pak));
-  if(!original.Contains("r.SceneColorFormat=2")||!original.Contains("r.BloomQuality=1")||!original.Contains("ScreenPercentage=100.000000"))throw new InvalidDataException("Unsupported game configuration");
-  string baseline=original.Replace("r.SceneColorFormat=2","r.SceneColorFormat=4").Replace("r.BloomQuality=1","r.BloomQuality=0");
+  if(!original.Contains("r.SceneColorFormat=2")||!Regex.IsMatch(original,@"r\.BloomQuality=\d+")||!original.Contains("ScreenPercentage=100.000000"))throw new InvalidDataException("Unsupported game configuration");
+  string baseline=Regex.Replace(original.Replace("r.SceneColorFormat=2","r.SceneColorFormat=4"),@"r\.BloomQuality=\d+","r.BloomQuality=0");
   int[] widths={960,1440,1536,1728,1920,2112,2160,2400,2496,2688,3072,3456,3840};int[] percentages={100,150,160,180,200,220,225,250,260,280,320,360,400};Directory.CreateDirectory(output);
   for(int i=0;i<widths.Length;i++) {
    string text=baseline;

@@ -19,21 +19,30 @@ if (-not (Test-Path -LiteralPath $GamePath)) {
     }
     Move-Item -LiteralPath $staging -Destination $target
 }
-if ((Get-FileHash -LiteralPath $GamePath).Hash -ne '92A21FF9E309CE5DD58B058C4B12329463697BB27FDA98B5DA353E0A73BD9C0F') { throw 'Only Farpoint CUSA04508 version 1.00 is supported.' }
+$ebootHash=(Get-FileHash -LiteralPath $GamePath -Algorithm SHA256).Hash
+$gameVersion=switch ($ebootHash) {
+    '92A21FF9E309CE5DD58B058C4B12329463697BB27FDA98B5DA353E0A73BD9C0F' { '1.00'; break }
+    'BA12A7B89CCFCBB5722794CAC1C5DF33B0C2B4FE6DD3C74286CB09DBB614BCB5' { '1.08'; break }
+    default { throw 'Only Farpoint CUSA04508 version 1.00 or 1.08 is supported.' }
+}
 & (Join-Path $PSScriptRoot 'initialize-metadata.ps1') -GamePath $GamePath -Package $package
-$profiles=Join-Path $PSScriptRoot 'resolution-profiles'
+$profiles=if ($gameVersion -eq '1.08') { Join-Path $PSScriptRoot 'resolution-profiles/v1.08' } else { Join-Path $PSScriptRoot 'resolution-profiles' }
+$pakDirectory=Join-Path (Split-Path $GamePath -Parent) 'refuge/content/paks'
+$sourcePak=Join-Path $pakDirectory 'pakchunk0-ps4.pak'
+if ($gameVersion -eq '1.08' -and (Test-Path -LiteralPath (Join-Path $pakDirectory 'pakchunk0-ps4_p.pak'))) {
+    $sourcePak=Join-Path $pakDirectory 'pakchunk0-ps4_p.pak'
+}
 $missing=@(960,1440,1536,1728,1920,2112,2160,2400,2496,2688,3072,3456,3840) | Where-Object { -not (Test-Path (Join-Path $profiles "eye-$_.pak")) }
 if ($missing) {
     if (-not ('FarpointProfiles' -as [type])) { Add-Type -Path (Join-Path $PSScriptRoot 'FarpointProfiles.cs') }
-    [FarpointProfiles]::Generate((Join-Path (Split-Path $GamePath -Parent) 'refuge/content/paks/pakchunk0-ps4.pak'), $profiles)
-    Write-Host 'Created resolution profiles from your game.'
+    [FarpointProfiles]::Generate($sourcePak, $profiles)
+    Write-Host "Created resolution profiles for Farpoint $gameVersion from your game."
 }
-$enhancementMarker=Join-Path $profiles 'enhancements-gamma-1.4.ready'
-$pakDirectory=Join-Path (Split-Path $GamePath -Parent) 'refuge/content/paks'
+$enhancementMarker=Join-Path $pakDirectory "enhancements-gamma-1.4-$gameVersion.ready"
 if (-not (Test-Path $enhancementMarker) -or -not (Test-Path (Join-Path $pakDirectory 'pakchunk100-PCVR-Sprint_P.pak')) -or -not (Test-Path (Join-Path $pakDirectory 'pakchunk101-PCVR-MemoryBudget_P.pak'))) {
     if (-not ('FarpointProfiles' -as [type])) { Add-Type -Path (Join-Path $PSScriptRoot 'FarpointProfiles.cs') }
-    [FarpointProfiles]::GenerateEnhancements((Join-Path $pakDirectory 'pakchunk0-ps4.pak'), $pakDirectory)
-    Set-Content -LiteralPath $enhancementMarker -Value 'v0.7.5'
+    [FarpointProfiles]::GenerateEnhancements($sourcePak, $pakDirectory)
+    Set-Content -LiteralPath $enhancementMarker -Value "v0.7.5-$gameVersion"
 }
 $userDir=Join-Path $PSScriptRoot 'user'
 New-Item -ItemType Directory $userDir -Force | Out-Null

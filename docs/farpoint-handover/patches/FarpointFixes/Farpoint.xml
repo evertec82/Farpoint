@@ -35,4 +35,9 @@
       <Line Type="bytes" Address="0x008D4E41" Value="83CAFF4839D3480F47DA6681E300C04C39E34C0F43E34C39E04C0F46E090"/>
     </PatchList>
   </Metadata>
+  <Metadata Title="Farpoint" Name="GPU pool sizing for extra direct memory (crash fix) 1.1" Note="Caps pools below 4 GiB and compares the budget in 64 bits; fixes render-thread writes to 0x3FC000 (v01.08)" Author="Braxus" PatchVer="1.1" AppVer="01.08" AppElf="eboot.bin" isEnabled="true">
+    <PatchList>
+      <Line Type="bytes" Address="0x00942A71" Value="83CAFF4839D3480F47DA6681E300C04C39E34C0F43E34C39E04C0F46E090"/>
+    </PatchList>
+  </Metadata>
 </Patch>

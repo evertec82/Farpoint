@@ -211,13 +211,16 @@ if (-not (Test-Path -LiteralPath $exe)) { throw "Missing emulator: $exe" }
 $GamePath = (Resolve-Path -LiteralPath $GamePath).Path
 if ([IO.Path]::GetFileName($GamePath) -ne 'eboot.bin') { throw 'Select the extracted Farpoint eboot.bin.' }
 # Reject a different executable rather than applying the prototype ABI to another game/version.
-$expectedHash = '92A21FF9E309CE5DD58B058C4B12329463697BB27FDA98B5DA353E0A73BD9C0F'
-if ((Get-FileHash -LiteralPath $GamePath -Algorithm SHA256).Hash -ne $expectedHash) {
-    throw 'This build currently supports only the tested Farpoint CUSA04508 version 1.00 executable.'
+$ebootHash = (Get-FileHash -LiteralPath $GamePath -Algorithm SHA256).Hash
+$gameVersion = switch ($ebootHash) {
+    '92A21FF9E309CE5DD58B058C4B12329463697BB27FDA98B5DA353E0A73BD9C0F' { '1.00'; break }
+    'BA12A7B89CCFCBB5722794CAC1C5DF33B0C2B4FE6DD3C74286CB09DBB614BCB5' { '1.08'; break }
+    default { throw 'This build currently supports Farpoint CUSA04508 version 1.00 or 1.08 executables.' }
 }
 # Local profiles contain the user's extracted game configuration and are not distributed
 # with the source. All retain the existing lighting workaround.
-$resolutionProfile = Join-Path $PSScriptRoot ("resolution-profiles/eye-$EyeWidth.pak")
+$profileDir = if ($gameVersion -eq '1.08') { Join-Path $PSScriptRoot 'resolution-profiles/v1.08' } else { Join-Path $PSScriptRoot 'resolution-profiles' }
+$resolutionProfile = Join-Path $profileDir ("eye-$EyeWidth.pak")
 if (-not (Test-Path -LiteralPath $resolutionProfile)) { throw "Missing local resolution profile: $resolutionProfile" }
 $overridePath = Join-Path (Split-Path $GamePath -Parent) 'refuge/content/paks/pakchunk99-PCVR_P.pak'
 if ($ValidateOnly) {

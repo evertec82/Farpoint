@@ -409,35 +409,160 @@ s32 PS4_SYSV_ABI sceVrTrackerGetPlayAreaWarningInfo(OrbisVrTrackerPlayAreaWarnin
 // before anything is changed.
 namespace FarpointLeftHand {
 
-constexpr u64 PadPoseSlot = 0x47391d8;
-constexpr u64 PadPoseFn = 0x34431a0;
-constexpr u64 GunPoseSlot = 0x47394c8;
-constexpr u64 GunPoseFn = 0x3445790;
-constexpr u64 TickSlot = 0x44be170;
-constexpr u64 TickFn = 0x11e4d0;
-constexpr u64 ConvertFn = 0x2a14d40;
-constexpr u64 IsDetachedFn = 0x162680;
-constexpr u64 AttachLeftHandFn = 0x15b420;
-constexpr u64 AttachToComponentFn = 0x1a7cc70;
-constexpr u64 KeepRelativeRules = 0x4b2afd0;
-constexpr u64 TrackedCharacterClass = 0x47676c0;
-// The script-callable functions the title's hand and arm animation asks: where each function
-// object is kept once made, and the native entry it holds.
-constexpr u64 AttachScript = 0x4769600;
-constexpr u64 AttachExec = 0x1b1b80;
-constexpr u64 DetachScript = 0x4769640;
-constexpr u64 DetachExec = 0x1b1d90;
-constexpr u64 GripPlaceScript = 0x47696d0; // GetLeftHandWeaponGripRelativeLocationAndRotation
-constexpr u64 GripPlaceExec = 0x1b23c0;
-constexpr u64 HandPlaceExec = 0x1b22c0; // GetLeftHandRelativeLocationAndRotation
-constexpr u64 WristScript = 0x47696f8;  // GetLeftWristTransform
-constexpr u64 WristExec = 0x1b2700;
-constexpr u64 IsDetachedScript = 0x4769790; // IsDetachedLeftHand
-constexpr u64 IsDetachedExec = 0x1b2f10;
-constexpr u64 WeaponUpdateScript = 0x47698d8; // UpdateWeaponAttachment
-constexpr u64 WeaponUpdateExec = 0x1b3f60;
-constexpr u64 IsLeftHandedScript = 0x47697a0; // IsLeftHanded
-constexpr u64 IsLeftHandedExec = 0x1b2f70;
+struct BuildOffsets {
+    const char* version_name;
+    u64 PadPoseSlot;
+    u64 PadPoseFn;
+    u64 GunPoseSlot;
+    u64 GunPoseFn;
+    u64 TickSlot;
+    u64 TickFn;
+    u64 ConvertFn;
+    u64 IsDetachedFn;
+    u64 AttachLeftHandFn;
+    u64 AttachToComponentFn;
+    u64 KeepRelativeRules;
+    u64 TrackedCharacterClass;
+    u64 AttachScript;
+    u64 AttachExec;
+    u64 DetachScript;
+    u64 DetachExec;
+    u64 GripPlaceScript;
+    u64 GripPlaceExec;
+    u64 HandPlaceExec;
+    u64 WristScript;
+    u64 WristExec;
+    u64 IsDetachedScript;
+    u64 IsDetachedExec;
+    u64 WeaponUpdateScript;
+    u64 WeaponUpdateExec;
+    u64 IsLeftHandedScript;
+    u64 IsLeftHandedExec;
+    u64 FNameCtor;
+    u64 PlaceHandFn;
+    u64 PlaceGripFn;
+    u64 PlayerDamageSlot;
+    u64 PlayerDamageFn;
+    u64 EnemyDamageSlots[2];
+    u64 EnemyDamageFn;
+    u64 HeatTickSlot;
+    u64 HeatTickFn;
+    u64 Manager;
+    u64 JitterCompare;
+    u64 SettingPointer;
+    u64 ShadowScalePointer;
+    u64 PreRenderSlot;
+    u64 PreRenderFn;
+    u64 FrustumFn;
+    u64 ShadowFitCallSite;
+    u64 ShadowFitFn;
+    u64 ShadowFitSpare;
+    u64 ShadowCasterVolumeFn;
+    u64 EitherEyeBoxTestFn;
+    u64 EitherEyeSpare;
+    std::array<u64, 4> EitherEyeCallSites;
+    u64 CutsceneTickSlot;
+    u64 CutsceneTickFn;
+    u64 CutsceneAppDelta;
+};
+
+constexpr BuildOffsets kOffsets100{
+    "v01.00",
+    0x47391d8, 0x34431a0, // PadPoseSlot, PadPoseFn
+    0x47394c8, 0x3445790, // GunPoseSlot, GunPoseFn
+    0x44be170, 0x11e4d0,  // TickSlot, TickFn
+    0x2a14d40,            // ConvertFn
+    0x162680,             // IsDetachedFn
+    0x15b420,             // AttachLeftHandFn
+    0x1a7cc70,            // AttachToComponentFn
+    0x4b2afd0,            // KeepRelativeRules
+    0x47676c0,            // TrackedCharacterClass
+    0x4769600, 0x1b1b80,  // AttachScript, AttachExec
+    0x4769640, 0x1b1d90,  // DetachScript, DetachExec
+    0x47696d0, 0x1b23c0,  // GripPlaceScript, GripPlaceExec
+    0x1b22c0,             // HandPlaceExec
+    0x47696f8, 0x1b2700,  // WristScript, WristExec
+    0x4769790, 0x1b2f10,  // IsDetachedScript, IsDetachedExec
+    0x47698d8, 0x1b3f60,  // WeaponUpdateScript, WeaponUpdateExec
+    0x47697a0, 0x1b2f70,  // IsLeftHandedScript, IsLeftHandedExec
+    0x50b3f0,             // FNameCtor
+    0x16bdc0,             // PlaceHandFn
+    0x16a8e0,             // PlaceGripFn
+    0x44c7ac0, 0x167f70,  // PlayerDamageSlot, PlayerDamageFn
+    {0x44b1210, 0x44c65b0}, 0xb3a90, // EnemyDamageSlots, EnemyDamageFn
+    0x44ae978, 0xaaf90,   // HeatTickSlot, HeatTickFn
+    0x4770558,            // Manager
+    0x00FE6DA6,           // JitterCompare
+    0x4ae0510,            // SettingPointer
+    0x4b25e18,            // ShadowScalePointer
+    0x4739ed0, 0x344eef0, 0x1ad4f20, // PreRenderSlot, PreRenderFn, FrustumFn
+    0x1a4a1ec, 0x1a4b160, 0x1a4b150, 0x1a4bb70, // ShadowFit
+    0x1ad4b10, 0x1031b12, {0x1031e26, 0x10321b2, 0x10324c1, 0x103277a}, // EitherEye
+    0x45b0188, 0x16e5130, 0x4749120, // Cutscene
+};
+
+constexpr BuildOffsets kOffsets108{
+    "v01.08",
+    0x47e5f98, 0x34c7660, // PadPoseSlot, PadPoseFn
+    0x47e6288, 0x34c9cf0, // GunPoseSlot, GunPoseFn
+    0x45718d8, 0x150200,  // TickSlot, TickFn
+    0x2b2bae0,            // ConvertFn
+    0x17c660,             // IsDetachedFn
+    0x1743f0,             // AttachLeftHandFn
+    0x1af4d60,            // AttachToComponentFn
+    0x4bd8b40,            // KeepRelativeRules
+    0x4813f08,            // TrackedCharacterClass
+    0x48162c8, 0x1e6910,  // AttachScript, AttachExec
+    0x4816308, 0x1e6b20,  // DetachScript, DetachExec
+    0x48163d8, 0x1e7420,  // GripPlaceScript, GripPlaceExec
+    0x1e7320,             // HandPlaceExec
+    0x4816400, 0x1e7760,  // WristScript, WristExec
+    0x48164a0, 0x1e7f70,  // IsDetachedScript, IsDetachedExec
+    0x4816668, 0x1e95f0,  // WeaponUpdateScript, WeaponUpdateExec
+    0x48164b0, 0x1e7fd0,  // IsLeftHandedScript, IsLeftHandedExec
+    0x5791f0,             // FNameCtor
+    0x187d20,             // PlaceHandFn
+    0x186840,             // PlaceGripFn
+    0x4570d20, 0x183ac0,  // PlayerDamageSlot, PlayerDamageFn
+    {0x4559f68, 0x456f7f8}, 0xb7990, // EnemyDamageSlots, EnemyDamageFn
+    0x45576c0, 0xae420,   // HeatTickSlot, HeatTickFn
+    0x481d7f8,            // Manager
+    0x01053326,           // JitterCompare
+    0x4b89998,            // SettingPointer
+    0x4bd3958,            // ShadowScalePointer
+    0x47e6c90, 0x34d3350, 0x1b4d070, // PreRenderSlot, PreRenderFn, FrustumFn
+    0x1ac1c4c, 0x1ac2bc0, 0x1ac2bb0, 0x1ac35d0, // ShadowFit
+    0x1b4cc60, 0x10890b2, {0x10893c6, 0x1089752, 0x1089a61, 0x1089d1a}, // EitherEye
+    0x465c868, 0x175d210, 0x47f5120, // Cutscene
+};
+
+static const BuildOffsets* g_offsets = &kOffsets100;
+
+static const BuildOffsets& SelectOffsets(u64 base) {
+    static std::atomic<bool> selected{false};
+    if (selected.load(std::memory_order_acquire) || base == 0) {
+        return *g_offsets;
+    }
+    const auto read_u64 = [](u64 addr) {
+        u64 v{};
+        std::memcpy(&v, reinterpret_cast<const void*>(addr), sizeof(v));
+        return v;
+    };
+    const auto matches = [&](const BuildOffsets& o) {
+        return read_u64(base + o.PadPoseSlot) == base + o.PadPoseFn &&
+               read_u64(base + o.GunPoseSlot) == base + o.GunPoseFn &&
+               read_u64(base + o.TickSlot) == base + o.TickFn;
+    };
+    if (matches(kOffsets100)) {
+        g_offsets = &kOffsets100;
+    } else if (matches(kOffsets108)) {
+        g_offsets = &kOffsets108;
+    }
+    selected.store(true, std::memory_order_release);
+    LOG_INFO(Lib_VrTracker, "Farpoint build offsets selected: {} (base {:#x})",
+             g_offsets->version_name, base);
+    return *g_offsets;
+}
 
 using PoseFn = u64(PS4_SYSV_ABI*)(u8* self, s32 index, u32 hand, void* orientation,
                                   void* position);
@@ -601,7 +726,7 @@ static void PS4_SYSV_ABI FakeTrackerResult(void* self, s32 slot, u8* out, u8 fre
         return;
     }
     t_left_request = true;
-    reinterpret_cast<ConvertFnT>(g_base + ConvertFn)(0, t_entry, out, 0, 0);
+    reinterpret_cast<ConvertFnT>(g_base + g_offsets->ConvertFn)(0, t_entry, out, 0, 0);
     t_left_request = false;
 }
 static void PS4_SYSV_ABI FakeTrackerUnused() {}
@@ -711,7 +836,7 @@ static void PS4_SYSV_ABI GripPlaceExecHook(u8* context, u8* frame, void* result)
     if (ModeFor(context) == Mode::Free) {
         // The same two outputs, measured to the hand mesh instead of the gun's grip.
         g_script_calls[2].fetch_add(1);
-        reinterpret_cast<ExecFn>(g_base + HandPlaceExec)(context, frame, result);
+        reinterpret_cast<ExecFn>(g_base + g_offsets->HandPlaceExec)(context, frame, result);
         return;
     }
     g_grip_place_exec(context, frame, result);
@@ -750,7 +875,7 @@ static void PS4_SYSV_ABI WristExecHook(u8* context, u8* frame, void* result) {
     static std::atomic<u64> socket_name{0};
     u64 name = socket_name.load();
     if (name == 0) {
-        reinterpret_cast<NameFn>(g_base + 0x50b3f0)(&name, "SecondaryHandAttachment", 1);
+        reinterpret_cast<NameFn>(g_base + g_offsets->FNameCtor)(&name, "SecondaryHandAttachment", 1);
         socket_name.store(name);
     }
     const auto gun_socket = Read<SocketTransformFn>(Read<const u8*>(gun_mesh) + 0x3b8);
@@ -919,32 +1044,33 @@ static void InstallScripts() {
     static bool is_left_handed = false;
     static bool weapon_update = false;
     if (!weapon_update) {
-        weapon_update = PointScript(WeaponUpdateScript, WeaponUpdateExec, &WeaponUpdateExecHook,
-                                    g_weapon_update_exec, "UpdateWeaponAttachment");
+        weapon_update = PointScript(g_offsets->WeaponUpdateScript, g_offsets->WeaponUpdateExec,
+                                    &WeaponUpdateExecHook, g_weapon_update_exec,
+                                    "UpdateWeaponAttachment");
     }
     if (!is_left_handed) {
-        is_left_handed = PointScript(IsLeftHandedScript, IsLeftHandedExec, &IsLeftHandedExecHook,
-                                     g_is_left_handed_exec, "IsLeftHanded");
+        is_left_handed = PointScript(g_offsets->IsLeftHandedScript, g_offsets->IsLeftHandedExec,
+                                     &IsLeftHandedExecHook, g_is_left_handed_exec, "IsLeftHanded");
     }
     if (!is_detached) {
-        is_detached = PointScript(IsDetachedScript, IsDetachedExec, &IsDetachedExecHook,
-                                  g_is_detached_exec, "IsDetachedLeftHand");
+        is_detached = PointScript(g_offsets->IsDetachedScript, g_offsets->IsDetachedExec,
+                                  &IsDetachedExecHook, g_is_detached_exec, "IsDetachedLeftHand");
     }
     if (!attach) {
-        attach = PointScript(AttachScript, AttachExec, &AttachExecHook, g_attach_exec,
-                             "AttachLeftHand");
+        attach = PointScript(g_offsets->AttachScript, g_offsets->AttachExec, &AttachExecHook,
+                             g_attach_exec, "AttachLeftHand");
     }
     if (!detach) {
-        detach = PointScript(DetachScript, DetachExec, &DetachExecHook, g_detach_exec,
-                             "DetachLeftHand");
+        detach = PointScript(g_offsets->DetachScript, g_offsets->DetachExec, &DetachExecHook,
+                             g_detach_exec, "DetachLeftHand");
     }
     if (!grip) {
-        grip = PointScript(GripPlaceScript, GripPlaceExec, &GripPlaceExecHook,
+        grip = PointScript(g_offsets->GripPlaceScript, g_offsets->GripPlaceExec, &GripPlaceExecHook,
                            g_grip_place_exec, "GetLeftHandWeaponGripRelativeLocationAndRotation");
     }
     if (!wrist) {
-        wrist = PointScript(WristScript, WristExec, &WristExecHook, g_wrist_exec,
-                            "GetLeftWristTransform");
+        wrist = PointScript(g_offsets->WristScript, g_offsets->WristExec, &WristExecHook,
+                            g_wrist_exec, "GetLeftWristTransform");
     }
 }
 
@@ -1049,6 +1175,9 @@ static std::array<ExecFn, sizeof...(I)> MakeCensusHooks(std::index_sequence<I...
     return {&CensusHook<I>...};
 }
 static void InstallCensus() {
+    if (g_offsets != &kOffsets100) {
+        return;
+    }
     static const std::array<ExecFn, NativeCount> hooks =
         MakeCensusHooks(std::make_index_sequence<NativeCount>{});
     static std::array<bool, NativeCount> done{}; // game thread
@@ -1109,7 +1238,7 @@ static void UpdateHand(u8* component) {
     }
     u8* const owner = Read<u8*>(component + 0xb0);
     const u8* const tracked_class = Read<const u8*>(reinterpret_cast<const u8*>(g_base) +
-                                                    TrackedCharacterClass);
+                                                    g_offsets->TrackedCharacterClass);
     if (owner == nullptr || tracked_class == nullptr) {
         return;
     }
@@ -1165,8 +1294,8 @@ static void UpdateHand(u8* component) {
     g_mode.store(mode);
     g_mode_time.store(NowMs());
 
-    const auto attach_to_gun = reinterpret_cast<CharacterFn>(g_base + AttachLeftHandFn);
-    bool on_gun = (reinterpret_cast<CharacterFn>(g_base + IsDetachedFn)(owner) & 0xff) == 0;
+    const auto attach_to_gun = reinterpret_cast<CharacterFn>(g_base + g_offsets->AttachLeftHandFn);
+    bool on_gun = (reinterpret_cast<CharacterFn>(g_base + g_offsets->IsDetachedFn)(owner) & 0xff) == 0;
     const u8* parent = Read<const u8*>(hand + 0xf0);
     static u32 changes = 0;
     static Mode mode_before = Mode::Title;
@@ -1176,11 +1305,11 @@ static void UpdateHand(u8* component) {
         // DetachLeftHand moves it to the body.
         if (!on_gun) {
             attach_to_gun(owner);
-            on_gun = (reinterpret_cast<CharacterFn>(g_base + IsDetachedFn)(owner) & 0xff) == 0;
+            on_gun = (reinterpret_cast<CharacterFn>(g_base + g_offsets->IsDetachedFn)(owner) & 0xff) == 0;
         }
         if (on_gun) {
-            reinterpret_cast<AttachFn>(g_base + AttachToComponentFn)(
-                hand, component, reinterpret_cast<const u8*>(g_base + KeepRelativeRules), 0);
+            reinterpret_cast<AttachFn>(g_base + g_offsets->AttachToComponentFn)(
+                hand, component, reinterpret_cast<const u8*>(g_base + g_offsets->KeepRelativeRules), 0);
             if (changes++ < 40) {
                 LOG_INFO(Lib_VrTracker, "Farpoint left hand: on the left controller");
             }
@@ -1213,7 +1342,7 @@ static void UpdateHand(u8* component) {
         using NameFn = void(PS4_SYSV_ABI*)(u64* out, const char* text, s32 find_type);
         static u64 bones[3]{}; // game thread
         if (bones[0] == 0) {
-            const auto make_name = reinterpret_cast<NameFn>(g_base + 0x50b3f0);
+            const auto make_name = reinterpret_cast<NameFn>(g_base + g_offsets->FNameCtor);
             make_name(&bones[1], "LeftForearm", 1);
             make_name(&bones[2], "LeftWrist", 1);
             make_name(&bones[0], "LeftArm", 1);
@@ -1258,7 +1387,7 @@ static void UpdateHand(u8* component) {
     g_reach_shift[1].store(shift.y);
     g_reach_shift[2].store(shift.z);
 
-    on_gun = (reinterpret_cast<CharacterFn>(g_base + IsDetachedFn)(owner) & 0xff) == 0;
+    on_gun = (reinterpret_cast<CharacterFn>(g_base + g_offsets->IsDetachedFn)(owner) & 0xff) == 0;
     parent = Read<const u8*>(hand + 0xf0);
 
     static u32 ticks = 0;
@@ -1277,8 +1406,8 @@ static void UpdateHand(u8* component) {
         // Where the title's own two functions put the hand's place and the gun's grip place.
         using PlaceFn = void(PS4_SYSV_ABI*)(u8* character, float* location, float* rotation);
         alignas(16) float hand_at[4]{}, hand_turn[4]{}, grip_at[4]{}, grip_turn[4]{};
-        reinterpret_cast<PlaceFn>(g_base + 0x16bdc0)(owner, hand_at, hand_turn);
-        reinterpret_cast<PlaceFn>(g_base + 0x16a8e0)(owner, grip_at, grip_turn);
+        reinterpret_cast<PlaceFn>(g_base + g_offsets->PlaceHandFn)(owner, hand_at, hand_turn);
+        reinterpret_cast<PlaceFn>(g_base + g_offsets->PlaceGripFn)(owner, grip_at, grip_turn);
         LOG_INFO(Lib_VrTracker,
                  "Farpoint left hand places: hand ({:.1f}, {:.1f}, {:.1f}) turn ({:.1f}, {:.1f}, "
                  "{:.1f}); gun grip ({:.1f}, {:.1f}, {:.1f}) turn ({:.1f}, {:.1f}, {:.1f})",
@@ -1329,13 +1458,6 @@ static void PS4_SYSV_ABI TickHook(u8* self, float delta, s32 type, void* tick_fu
 //  - SHADPS4_FARPOINT_NO_OVERHEAT=1: weapons do not heat up (the heat component's tick starts
 //    from a heat of zero, and the title's own code then ends any overheat).
 namespace Cheats {
-constexpr u64 PlayerDamageSlot = 0x44c7ac0; // TrackedCharacter vtable 0x44c7590 + 0x530
-constexpr u64 PlayerDamageFn = 0x167f70;
-constexpr u64 EnemyDamageSlots[2] = {0x44b1210, 0x44c65b0}; // vtables 0x44b0ce0, 0x44c6080
-constexpr u64 EnemyDamageFn = 0xb3a90;
-constexpr u64 HeatTickSlot = 0x44ae978; // WeaponHeatUpComponent vtable 0x44ae6a0 + 0x2d8
-constexpr u64 HeatTickFn = 0xaaf90;
-
 using DamageFn = float(PS4_SYSV_ABI*)(u8* self, float damage, void* event, void* instigator,
                                       void* causer);
 static DamageFn g_player_damage = nullptr;
@@ -1403,28 +1525,29 @@ static void Install(u64 base) {
     const auto point = [base](u64 slot, void* function) {
         std::memcpy(reinterpret_cast<void*>(base + slot), &function, sizeof(function));
     };
+    const auto& o = SelectOffsets(base);
     if (g_god) {
-        if (holds(PlayerDamageSlot, PlayerDamageFn)) {
-            g_player_damage = reinterpret_cast<DamageFn>(base + PlayerDamageFn);
-            point(PlayerDamageSlot, reinterpret_cast<void*>(&PlayerDamageHook));
+        if (holds(o.PlayerDamageSlot, o.PlayerDamageFn)) {
+            g_player_damage = reinterpret_cast<DamageFn>(base + o.PlayerDamageFn);
+            point(o.PlayerDamageSlot, reinterpret_cast<void*>(&PlayerDamageHook));
         } else {
             LOG_WARNING(Lib_VrTracker, "Farpoint play aids: player damage entry not as expected");
         }
     }
     if (g_damage_scale != 1.0f) {
-        if (holds(EnemyDamageSlots[0], EnemyDamageFn) &&
-            holds(EnemyDamageSlots[1], EnemyDamageFn)) {
-            g_enemy_damage = reinterpret_cast<DamageFn>(base + EnemyDamageFn);
-            point(EnemyDamageSlots[0], reinterpret_cast<void*>(&EnemyDamageHook));
-            point(EnemyDamageSlots[1], reinterpret_cast<void*>(&EnemyDamageHook));
+        if (holds(o.EnemyDamageSlots[0], o.EnemyDamageFn) &&
+            holds(o.EnemyDamageSlots[1], o.EnemyDamageFn)) {
+            g_enemy_damage = reinterpret_cast<DamageFn>(base + o.EnemyDamageFn);
+            point(o.EnemyDamageSlots[0], reinterpret_cast<void*>(&EnemyDamageHook));
+            point(o.EnemyDamageSlots[1], reinterpret_cast<void*>(&EnemyDamageHook));
         } else {
             LOG_WARNING(Lib_VrTracker, "Farpoint play aids: enemy damage entries not as expected");
         }
     }
     if (g_no_overheat) {
-        if (holds(HeatTickSlot, HeatTickFn)) {
-            g_heat_tick = reinterpret_cast<TickFnT>(base + HeatTickFn);
-            point(HeatTickSlot, reinterpret_cast<void*>(&HeatTickHook));
+        if (holds(o.HeatTickSlot, o.HeatTickFn)) {
+            g_heat_tick = reinterpret_cast<TickFnT>(base + o.HeatTickFn);
+            point(o.HeatTickSlot, reinterpret_cast<void*>(&HeatTickHook));
         } else {
             LOG_WARNING(Lib_VrTracker, "Farpoint play aids: weapon heat entry not as expected");
         }
@@ -1438,7 +1561,6 @@ static void Install(u64 base) {
 // (as the game's own code does), and the two copies of the value it keeps, the game thread's
 // and the renderer's, are both written. Settings of other kinds are reported and skipped.
 namespace Cvars {
-constexpr u64 Manager = 0x4770558; // -> the console manager object
 struct Held {
     std::string name;
     bool is_float{};
@@ -1497,7 +1619,7 @@ static void ApplyOne(u64 base, Held& held) {
             return;
         }
         if (held.data == nullptr) {
-            u8* const manager = Read<u8*>(reinterpret_cast<const u8*>(base + Manager));
+            u8* const manager = Read<u8*>(reinterpret_cast<const u8*>(base + SelectOffsets(base).Manager));
             if (manager == nullptr) {
                 return;
             }
@@ -1954,8 +2076,7 @@ static void Keys(u64 base) {
         // reach the View buffer's TemporalAAParams; ClipToPrevClip is made without them.
         static int jitter_state = -1; // -1 not checked; 0 unusable; 1 checked
         static bool jitter_on = false;
-        constexpr u64 JitterCompare = 0x00FE6DA6;
-        u8* const compare = reinterpret_cast<u8*>(base + JitterCompare);
+        u8* const compare = reinterpret_cast<u8*>(base + SelectOffsets(base).JitterCompare);
         if (jitter_state < 0) {
             static constexpr u8 Expected[] = {0x42, 0x83, 0xBC, 0x33, 0xF0, 0x11, 0x00, 0x00};
             static constexpr u8 Branch[] = {0x0F, 0x85, 0xAB, 0x00, 0x00, 0x00};
@@ -2019,7 +2140,6 @@ static void Keys(u64) {}
 // distant objects at the right eye's outer edge. With the setting at 0 the right eye is
 // worked out by itself, at the cost of that work.
 namespace RightEye {
-constexpr u64 SettingPointer = 0x4ae0510; // -> two ints: the game thread's and the renderer's
 static bool g_wanted = false;
 static u64 g_image = 0;
 static float g_shadow_scale = -1.0f;
@@ -2042,7 +2162,8 @@ static void Apply(u64 base, bool first) {
     if (!g_wanted) {
         return;
     }
-    auto* const values = Read<s32*>(reinterpret_cast<const u8*>(base + SettingPointer));
+    auto* const values =
+        Read<s32*>(reinterpret_cast<const u8*>(base + SelectOffsets(base).SettingPointer));
     if (values == nullptr) {
         if (first) {
             LOG_WARNING(Lib_VrTracker, "Farpoint right eye: the setting is not there yet");
@@ -2076,12 +2197,12 @@ static void Apply(u64 base, bool first) {
 // the game itself limits the scale to 2). For finding out whether shadows that change as the
 // head turns do so where the detailed maps end. The setting's place is known to the game only
 // once it has drawn a shadow, so it is looked for now and then.
-constexpr u64 ShadowScalePointer = 0x4b25e18; // -> two floats: game thread's, renderer's
 static void ApplyShadowScale(u64 base) {
     if (g_shadow_scale < 0.0f) {
         return;
     }
-    auto* const values = Read<float*>(reinterpret_cast<const u8*>(base + ShadowScalePointer));
+    auto* const values =
+        Read<float*>(reinterpret_cast<const u8*>(base + SelectOffsets(base).ShadowScalePointer));
     if (values == nullptr) {
         return;
     }
@@ -2142,9 +2263,6 @@ static void Again() {
 // as wide to both sides as the wider side, each time the headset's late pose update has
 // rebuilt it and before the renderer uses it.
 namespace WideCull {
-constexpr u64 PreRenderSlot = 0x4739ed0; // the headset's view extension, before a view is drawn
-constexpr u64 PreRenderFn = 0x344eef0;
-constexpr u64 FrustumFn = 0x1ad4f20; // (volume, view-projection matrix, with near plane)
 using PreRenderFnT = void(PS4_SYSV_ABI*)(u8* self, void* commands, u8* view);
 using FrustumFnT = void(PS4_SYSV_ABI*)(u8* volume, const float* matrix, u32 near_plane);
 static PreRenderFnT g_pre_render = nullptr;
@@ -2185,14 +2303,15 @@ static void Install(u64 base) {
     if (value == nullptr || value[0] != '1') {
         return;
     }
-    if (Read<u64>(reinterpret_cast<const u8*>(base + PreRenderSlot)) != base + PreRenderFn) {
+    const auto& o = SelectOffsets(base);
+    if (Read<u64>(reinterpret_cast<const u8*>(base + o.PreRenderSlot)) != base + o.PreRenderFn) {
         LOG_WARNING(Lib_VrTracker, "Farpoint wide cull: the view entry is not as expected");
         return;
     }
-    g_pre_render = reinterpret_cast<PreRenderFnT>(base + PreRenderFn);
-    g_frustum = reinterpret_cast<FrustumFnT>(base + FrustumFn);
+    g_pre_render = reinterpret_cast<PreRenderFnT>(base + o.PreRenderFn);
+    g_frustum = reinterpret_cast<FrustumFnT>(base + o.FrustumFn);
     void* const hook = reinterpret_cast<void*>(&PreRenderHook);
-    std::memcpy(reinterpret_cast<void*>(base + PreRenderSlot), &hook, sizeof(hook));
+    std::memcpy(reinterpret_cast<void*>(base + o.PreRenderSlot), &hook, sizeof(hook));
     LOG_INFO(Lib_VrTracker, "Farpoint wide cull: installed");
 }
 } // namespace WideCull
@@ -2208,10 +2327,6 @@ static void Install(u64 base) {
 // The fit (0x1a4b160) is called from one place in the shadow set-up (0x1a4a1ec). That call
 // is pointed at 16 unused bytes just before the fit, which jump to the function below.
 namespace ShadowFit {
-constexpr u64 CallSite = 0x1a4a1ec;    // e8 <rel32> -> 0x1a4b160
-constexpr u64 FitFn = 0x1a4b160;       // (light, view, cascade, precomputed, settings) -> sphere
-constexpr u64 Spare = 0x1a4b150;       // 16 bytes of 0x90 between two functions
-constexpr u64 CasterVolumeFn = 0x1a4bb70; // (light, corners[8], light direction, volume, plane, plane)
 struct Sphere {
     float x, y, z, w;
 };
@@ -2285,25 +2400,27 @@ static void Install(u64 base) {
     if (value == nullptr || value[0] != '1') {
         return;
     }
-    u8* const call = reinterpret_cast<u8*>(base + CallSite);
-    u8* const spare = reinterpret_cast<u8*>(base + Spare);
+    const auto& o = SelectOffsets(base);
+    u8* const call = reinterpret_cast<u8*>(base + o.ShadowFitCallSite);
+    u8* const spare = reinterpret_cast<u8*>(base + o.ShadowFitSpare);
     const bool call_as_expected =
-        call[0] == 0xe8 && static_cast<s64>(CallSite) + 5 + Read<s32>(call + 1) ==
-                               static_cast<s64>(FitFn);
+        call[0] == 0xe8 && static_cast<s64>(o.ShadowFitCallSite) + 5 + Read<s32>(call + 1) ==
+                               static_cast<s64>(o.ShadowFitFn);
     const bool spare_as_expected =
         std::all_of(spare, spare + 16, [](u8 byte) { return byte == 0x90; });
     if (!call_as_expected || !spare_as_expected) {
         LOG_WARNING(Lib_VrTracker, "Farpoint shadow fit: the game's code is not as expected");
         return;
     }
-    g_fit = reinterpret_cast<FitFnT>(base + FitFn);
-    g_caster_volume = reinterpret_cast<CasterVolumeFnT>(base + CasterVolumeFn);
+    g_fit = reinterpret_cast<FitFnT>(base + o.ShadowFitFn);
+    g_caster_volume = reinterpret_cast<CasterVolumeFnT>(base + o.ShadowCasterVolumeFn);
     // jmp [rip+0]; <address>
     u8 stub[14]{0xff, 0x25, 0x00, 0x00, 0x00, 0x00};
     const u64 hook = reinterpret_cast<u64>(&FitHook);
     std::memcpy(stub + 6, &hook, sizeof(hook));
     std::memcpy(spare, stub, sizeof(stub));
-    const s32 to_spare = static_cast<s32>(static_cast<s64>(Spare) - static_cast<s64>(CallSite) - 5);
+    const s32 to_spare =
+        static_cast<s32>(static_cast<s64>(o.ShadowFitSpare) - static_cast<s64>(o.ShadowFitCallSite) - 5);
     std::memcpy(call + 1, &to_spare, sizeof(to_spare));
     LOG_INFO(Lib_VrTracker, "Farpoint shadow fit: installed");
 }
@@ -2320,9 +2437,6 @@ static void Install(u64 base) {
 // Each worker calls the box test (0x1ad4b10) directly, once. Those four calls are pointed at
 // 14 unused bytes just before the first worker, which jump to the function below.
 namespace EitherEye {
-constexpr u64 BoxTestFn = 0x1ad4b10; // (volume, box centre, box half-size) -> inside?
-constexpr u64 Spare = 0x1031b12;     // 14 bytes of 0x90 between two functions
-constexpr std::array<u64, 4> CallSites{0x1031e26, 0x10321b2, 0x10324c1, 0x103277a};
 constexpr u64 VolumeInView = 0x9d0;
 constexpr u64 PassInView = 0x8c0; // 1 left eye, 2 right eye
 constexpr u64 ViewStride = 0x2570;
@@ -2362,28 +2476,29 @@ static void Install(u64 base) {
     if (!on && !(value != nullptr && std::string_view{value} == "key")) {
         return;
     }
-    u8* const spare = reinterpret_cast<u8*>(base + Spare);
+    const auto& o = SelectOffsets(base);
+    u8* const spare = reinterpret_cast<u8*>(base + o.EitherEyeSpare);
     bool as_expected = std::all_of(spare, spare + 14, [](u8 byte) { return byte == 0x90; });
-    for (const u64 site : CallSites) {
+    for (const u64 site : o.EitherEyeCallSites) {
         const u8* const call = reinterpret_cast<const u8*>(base + site);
         // add rdi, 0x9d0 ; call <box test>
         as_expected = as_expected && Read<u32>(call - 4) == 0x9d0 && call[0] == 0xe8 &&
                       static_cast<s64>(site) + 5 + Read<s32>(call + 1) ==
-                          static_cast<s64>(BoxTestFn);
+                          static_cast<s64>(o.EitherEyeBoxTestFn);
     }
     if (!as_expected) {
         LOG_WARNING(Lib_VrTracker, "Farpoint either eye: the game's code is not as expected");
         return;
     }
-    g_box_test = reinterpret_cast<BoxTestFnT>(base + BoxTestFn);
+    g_box_test = reinterpret_cast<BoxTestFnT>(base + o.EitherEyeBoxTestFn);
     // jmp [rip+0]; <address>
     u8 stub[14]{0xff, 0x25, 0x00, 0x00, 0x00, 0x00};
     const u64 hook = reinterpret_cast<u64>(&BoxTestHook);
     std::memcpy(stub + 6, &hook, sizeof(hook));
     std::memcpy(spare, stub, sizeof(stub));
-    for (const u64 site : CallSites) {
+    for (const u64 site : o.EitherEyeCallSites) {
         const s32 to_spare =
-            static_cast<s32>(static_cast<s64>(Spare) - static_cast<s64>(site) - 5);
+            static_cast<s32>(static_cast<s64>(o.EitherEyeSpare) - static_cast<s64>(site) - 5);
         std::memcpy(reinterpret_cast<u8*>(base + site) + 1, &to_spare, sizeof(to_spare));
     }
     Cvars::g_either_eye_on.store(on, std::memory_order_relaxed);
@@ -2400,9 +2515,6 @@ static void Install(u64 base) {
 // and the real clock moved, so that it can be told whether the scene kept step, and how even
 // the frames were.
 namespace Cutscene {
-constexpr u64 TickSlot = 0x45b0188; // the sequence actor's tick in its table
-constexpr u64 TickFn = 0x16e5130;   // (actor, frame length in seconds)
-constexpr u64 AppDelta = 0x4749120; // the engine's frame length, a double
 using TickFnT = void(PS4_SYSV_ABI*)(u8* actor, float delta);
 using Clock = std::chrono::steady_clock;
 static TickFnT g_tick = nullptr;
@@ -2503,7 +2615,8 @@ static void PS4_SYSV_ABI TickHook(u8* actor, float delta) {
     const double gap = Seconds(now - scene->last_tick);
     scene->last_tick = now;
     const double moved = static_cast<double>(after) - before;
-    const double app_delta = Read<double>(reinterpret_cast<const u8*>(g_image + AppDelta));
+    const double app_delta =
+        Read<double>(reinterpret_cast<const u8*>(g_image + g_offsets->CutsceneAppDelta));
     ++scene->ticks;
     ++scene->ticks_total;
     scene->delta += delta;
@@ -2544,14 +2657,16 @@ static void Install(u64 base) {
     if (value != nullptr && value[0] == '0') {
         return;
     }
-    if (Read<u64>(reinterpret_cast<const u8*>(base + TickSlot)) != base + TickFn) {
+    const auto& o = SelectOffsets(base);
+    if (Read<u64>(reinterpret_cast<const u8*>(base + o.CutsceneTickSlot)) !=
+        base + o.CutsceneTickFn) {
         LOG_WARNING(Lib_VrTracker, "Farpoint cutscene log: the tick entry is not as expected");
         return;
     }
     g_image = base;
-    g_tick = reinterpret_cast<TickFnT>(base + TickFn);
+    g_tick = reinterpret_cast<TickFnT>(base + o.CutsceneTickFn);
     void* const hook = reinterpret_cast<void*>(&TickHook);
-    std::memcpy(reinterpret_cast<void*>(base + TickSlot), &hook, sizeof(hook));
+    std::memcpy(reinterpret_cast<void*>(base + o.CutsceneTickSlot), &hook, sizeof(hook));
     LOG_INFO(Lib_VrTracker, "Farpoint cutscene log: installed");
 }
 } // namespace Cutscene
@@ -2568,6 +2683,7 @@ static void Install() {
     if (base == 0) {
         return;
     }
+    const auto& o = SelectOffsets(base);
     Cheats::Install(base);
     RightEye::Apply(base, true);
     WideCull::Install(base);
@@ -2580,27 +2696,28 @@ static void Install() {
     const auto holds = [base](u64 slot, u64 function) {
         return Read<u64>(reinterpret_cast<const u8*>(base + slot)) == base + function;
     };
-    if (!holds(PadPoseSlot, PadPoseFn) || !holds(GunPoseSlot, GunPoseFn) ||
-        !holds(TickSlot, TickFn)) {
+    if (!holds(o.PadPoseSlot, o.PadPoseFn) || !holds(o.GunPoseSlot, o.GunPoseFn) ||
+        !holds(o.TickSlot, o.TickFn)) {
         LOG_WARNING(Lib_VrTracker,
                     "Farpoint left hand: this is not the build of the game it was made for "
                     "(table entries {:#x}, {:#x}, {:#x} at base {:#x}); left as it is",
-                    Read<u64>(reinterpret_cast<const u8*>(base + PadPoseSlot)),
-                    Read<u64>(reinterpret_cast<const u8*>(base + GunPoseSlot)),
-                    Read<u64>(reinterpret_cast<const u8*>(base + TickSlot)), base);
+                    Read<u64>(reinterpret_cast<const u8*>(base + o.PadPoseSlot)),
+                    Read<u64>(reinterpret_cast<const u8*>(base + o.GunPoseSlot)),
+                    Read<u64>(reinterpret_cast<const u8*>(base + o.TickSlot)), base);
         return;
     }
     g_base = base;
-    g_pad_pose = reinterpret_cast<PoseFn>(base + PadPoseFn);
-    g_gun_pose = reinterpret_cast<PoseFn>(base + GunPoseFn);
-    g_tick = reinterpret_cast<TickFnT>(base + TickFn);
+    g_pad_pose = reinterpret_cast<PoseFn>(base + o.PadPoseFn);
+    g_gun_pose = reinterpret_cast<PoseFn>(base + o.GunPoseFn);
+    g_tick = reinterpret_cast<TickFnT>(base + o.TickFn);
     const auto point = [base](u64 slot, void* function) {
         std::memcpy(reinterpret_cast<void*>(base + slot), &function, sizeof(function));
     };
-    point(PadPoseSlot, reinterpret_cast<void*>(&PadPoseHook));
-    point(GunPoseSlot, reinterpret_cast<void*>(&GunPoseHook));
-    point(TickSlot, reinterpret_cast<void*>(&TickHook));
-    LOG_INFO(Lib_VrTracker, "Farpoint left hand: installed at base {:#x}", base);
+    point(o.PadPoseSlot, reinterpret_cast<void*>(&PadPoseHook));
+    point(o.GunPoseSlot, reinterpret_cast<void*>(&GunPoseHook));
+    point(o.TickSlot, reinterpret_cast<void*>(&TickHook));
+    LOG_INFO(Lib_VrTracker, "Farpoint left hand: installed ({}) at base {:#x}", o.version_name,
+             base);
 }
 
 } // namespace FarpointLeftHand
